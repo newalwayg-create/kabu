@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from .config import THEME_BLACKLIST, Rules
-from .indicators import enrich
+from .indicators import enrich, regular_dividends
 from .portfolio import corr_filter, expected_returns, ledoit_wolf, metrics, optimize
 
 PARK = "1489.T"  # 割安な個別株がない時のコア資金の待機先（日経高配当株50 ETF）
@@ -119,7 +119,8 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
         dv = prices[c]["Dividends"]
         exd = list(dv[dv > 0].index)
         ex[c] = _days_to_next(exd, cal)
-        ad[c] = _cut_events(dv[dv > 0])
+        rd = regular_dividends(dv.fillna(0.0))  # 特別配当の翌年を「減配」と誤判定しないように
+        ad[c] = _cut_events(rd[rd > 0])
     f = {k: pd.DataFrame(v, index=cal) for k, v in cols.items()}
     f["Close_ff"] = f["Close"].ffill()
     n225 = prices["^N225"]["Close"].reindex(cal).ffill()

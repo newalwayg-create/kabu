@@ -49,9 +49,23 @@ def slope(s: pd.Series, n: int) -> pd.Series:
     return s.rolling(n).apply(lambda y: float(np.dot(x, y)), raw=True)
 
 
+def regular_dividends(dv: pd.Series, cap: float = 1.5) -> pd.Series:
+    """特別配当・記念配当を除いた「普通配当」. 直前4回の最大値×1.5を超える分は一時的とみなして削る."""
+    ev = dv[dv > 0].astype(float).copy()
+    vals = ev.to_numpy(copy=True)
+    for j in range(len(vals)):
+        prev = vals[max(0, j - 4):j]
+        if len(prev) >= 2 and vals[j] > cap * prev.max():
+            vals[j] = cap * prev.max()
+    ev[:] = vals
+    out = dv.astype(float).copy() * 0.0
+    out.loc[ev.index] = ev
+    return out
+
+
 def ttm_dividend(df: pd.DataFrame) -> pd.Series:
-    """各日時点の直近12か月の実績配当（権利落ち日ベース）."""
-    dv = df["Dividends"].fillna(0.0)
+    """各日時点の直近12か月の普通配当（権利落ち日ベース、特別配当は除く）."""
+    dv = regular_dividends(df["Dividends"].fillna(0.0))
     return dv.rolling("365D").sum()
 
 

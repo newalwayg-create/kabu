@@ -205,7 +205,8 @@ def run_all():
             mc_paths[(lab, sk)] = mc["caps"]
             row = {"前提": lab, "入金": sk}
             for st_, need in needs.items():
-                row[f"月{st_ // 10000}万(元本{need / 1e4:,.0f}万) 年数"] = np.nanmedian(mc["reach"][st_] / 12)
+                row[f"月{st_ // 10000}万 必要元本(万円)"] = need / 1e4
+                row[f"月{st_ // 10000}万 到達年数"] = np.nanmedian(mc["reach"][st_] / 12)
             row["5年後の資産(中央値・万円)"] = np.median(mc["caps"][:, 59]) / 1e4
             mc_rows.append(row)
     mct = pd.DataFrame(mc_rows)
@@ -229,10 +230,7 @@ def run_all():
         "",
         old_exit.round(2).to_markdown(),
         "",
-        "- **勝ち平均と負け平均がほぼ同じで、勝率は5割弱。** 手数料・スリッページを引くとマイナスになる構造。",
-        "- 利確の目標（+8〜12%）にはほとんど届かず、届く前に「資金流出」の早めの利確（平均+0.7%前後）や期限で終わる。",
-        "- 損切り（−5%）は数日で当たることが多い。押し目を拾っても、そのまま下に抜ける銘柄が多かった。",
-        "- 銘柄単体の資金流入（OBV・CMF）しか見ておらず、**業種全体からお金が抜けている最中の押し目も買っていた。**",
+        *_swing_diag(old, old_exit),
         "",
         "### 改良案のウォークフォワード（前半で作ったルールが後半でも通用するか。案はすべて事前に決めて全部載せる）",
         "",
@@ -302,6 +300,26 @@ def run_all():
     (OUT / "report.md").write_text("\n".join(md), encoding="utf-8")
     return {"swt": swt, "old": old, "old_exit": old_exit, "tab": tab, "dd": dd, "rp": rp, "mct": mct,
             "main_key": main_key, "swing_ok": swing_ok}
+
+
+def _swing_diag(old, ex) -> list:
+    a = old.loc["全期間"]
+
+    def g(k, c="回数"):
+        return ex.loc[k, c] if k in ex.index else 0
+
+    stops = g("スイング売(損切り)") + g("スイング売(損切り(窓))")
+    tgt = g("スイング売(利確)") + g("スイング売(利確(窓))")
+    return [
+        f"- **勝ち平均 {a['勝ち平均%']:+.1f}% と負け平均 {a['負け平均%']:+.1f}% がほぼ同じなのに、勝率は {a['勝率%']:.0f}%。**"
+        f"この組み合わせでは、コストを引くと構造的にマイナスになる（PF {a['PF']:.2f}。1を下回ると負け）。",
+        f"- {int(a['回数'])}回のうち、損切りが {int(stops)}回、目標まで届いた利確は {int(tgt)}回だけ。"
+        f"損切りは平均 {g('スイング売(損切り)', '平均保有日数'):.0f}日で当たっていて、押し目を買ってもそのまま下に抜けることが多い。",
+        f"- 「資金流出」での早めの利確が {int(g('スイング売(資金流出)'))}回（平均 {g('スイング売(資金流出)', '平均損益%'):+.1f}%）。"
+        "利益を伸ばす前に降りている。",
+        "- 銘柄単体の資金流入（OBV・CMF）しか見ておらず、業種全体からお金が抜けている最中の押し目も買っていた。"
+        "→ 改良案では33業種の資金フローを条件にした。",
+    ]
 
 
 def _charts(eqs, replay, mc_paths, mc_need, rb, main_key):
