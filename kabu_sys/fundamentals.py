@@ -133,6 +133,8 @@ def screen(df: pd.DataFrame, rules: Rules, listing: pd.DataFrame | None = None,
         d["業種"] = d.get("業種", "?")
         d["特色"] = ""
     px = d["コード"].map(last_price) if last_price is not None else np.nan
+    # Yahoo の EPS 行が取れない銘柄は ROE×1株純資産 で近似（純利益÷株数とほぼ同じ）
+    d["EPS"] = d["EPS"].where(d["EPS"].notna(), d["ROE%"] / 100 * d["BPS"])
     d["PER"] = np.where(d["EPS"] > 0, px / d["EPS"], np.nan)
     d["PBR"] = np.where(d["BPS"] > 0, px / d["BPS"], np.nan)
     fin = d["業種"].isin(FINANCIAL_SECTORS) | d["コード"].isin(FINANCIAL_CODES)
