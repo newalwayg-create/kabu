@@ -1,0 +1,571 @@
+"""コア（高配当・NISA優先）＋サテライト（スイング・特定口座）の日次バックテスト.
+
+売買のタイミング:
+  - シグナルは当日終値までの情報で判定し、翌営業日の寄付きで約定（後知恵なし）
+  - スイングの損切り・利確は逆指値/指値として場中に約定（窓開けは寄付き値で約定）
+  - 給料日（毎月25日以降の最初の営業日）に入金し、翌営業日にコアを買い増し
+口座:
+  - コアは NISA 成長投資枠を優先（年240万・生涯1200万）。枠を超えた分は特定口座
+  - スイングは特定口座（損益通算できるため）
+  - 税金は特定口座の (売買損益 + 配当) を年末に通算して 20.315%
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+
+from .config import THEME_BLACKLIST, Rules
+from .indicators import enrich
+from .portfolio import corr_filter, expected_returns, ledoit_wolf, metrics, optimize
+
+PARK = "1489.T"  # 割安な個別株がない時のコア資金の待機先（日経高配当株50 ETF）
+SYNTH_EARN = ["02-07", "05-10", "08-07", "11-07"]  # 決算日が取れない銘柄の代替（3月決算の標準的な時期）
+
+
+# ------------------------------------------------------------------ 準備
+@dataclass
+class Panel:
+    cal: pd.DatetimeIndex
+    f: dict  # field -> DataFrame (cal x code)
+    codes: list
+    next_earn: pd.DataFrame  # 次の決算日まで何営業日か
+    days_to_exdiv: pd.DataFrame  # 次の権利落ち日まで何営業日か
+    cut_dates: dict  # code -> 減配が判明した日（権利落ち日）
+    div_dates: dict  # code -> 配当の権利落ち日
+    sector: pd.Series
+    fund_ok: pd.Series
+    regime_weak: pd.Series  # True なら地合い悪化
+
+
+def _earn_dates(dates: list, cal: pd.DatetimeIndex) -> list:
+    known = sorted(pd.Timestamp(d) for d in dates)
+    years = range(cal[0].year - 1, cal[-1].year + 2)
+    if not known:
+        return sorted(pd.Timestamp(f"{y}-{md}") for y in years for md in SYNTH_EARN)
+    out = set(known)
+    first = known[0]
+    seed = [d for d in known if d < first + pd.Timedelta(days=365)]
+    for d in seed:  # 既知の最古の1年分を1年ずつ過去へ延ばす（日本企業の決算日は毎年ほぼ同じ）
+        k = 1
+        while d - pd.Timedelta(days=365 * k) >= cal[0] - pd.Timedelta(days=400):
+            out.add(d - pd.Timedelta(days=365 * k))
+            k += 1
+    return sorted(out)
+
+
+def _days_to_next(event_dates: list, cal: pd.DatetimeIndex) -> np.ndarray:
+    """各営業日から見て、次のイベント（当日含む）まで何営業日か."""
+    if not event_dates:
+        return np.full(len(cal), 9999)
+    pos = np.searchsorted(cal.values, np.array(event_dates, dtype="datetime64[ns]"))
+    pos = np.unique(pos[pos < len(cal)])
+    out = np.full(len(cal), 9999)
+    nxt = 9999
+    j = len(pos) - 1
+    for i in range(len(cal) - 1, -1, -1):
+        while j >= 0 and pos[j] >= i:
+            nxt = pos[j]
+            j -= 1
+        out[i] = nxt - i if nxt != 9999 else 9999
+    return out
+
+
+def _cut_events(ev: pd.Series, tol: float = 0.95) -> pd.DatetimeIndex:
+    """直近k回の配当合計 < その前のk回の合計×tol となった権利落ち日（k=年間の支払回数）.
+
+    暦年で合計すると権利落ち日のずれで「減配」と誤判定しやすいため、支払い回数ベースで比べる.
+    """
+    if len(ev) < 2:
+        return pd.DatetimeIndex([])
+    out = []
+    for j in range(len(ev)):
+        d = ev.index[j]
+        past = ev[(ev.index > d - pd.Timedelta(days=3 * 365)) & (ev.index <= d)]
+        k = int(np.clip(round(len(past) / 3), 1, 4)) if d - ev.index[0] > pd.Timedelta(days=3 * 365) else \
+            int(np.clip(round(len(ev[ev.index <= d]) / max(1, (d - ev.index[0]).days / 365)), 1, 4))
+        if j + 1 < 2 * k:
+            continue
+        now, prev = ev.iloc[j - k + 1:j + 1].sum(), ev.iloc[j - 2 * k + 1:j - k + 1].sum()
+        if now < prev * tol:
+            out.append(d)
+    return pd.DatetimeIndex(out)
+
+
+def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) -> Panel:
+    bench = prices["1306.T"]
+    cal = bench.index[bench.index >= pd.Timestamp("2011-01-01")]
+    codes = [c for c in prices if c[0].isdigit() and c in set(fund["コード"])] + [PARK]
+    fields = ["Open", "High", "Low", "Close", "Dividends", "sma25", "sma75", "sma200", "rsi", "atr",
+              "obv_slope", "cmf", "mfi", "ret63", "ttm_div", "yield", "yield_avg5", "turnover"]
+    cols = {k: {} for k in fields}
+    ne, ex, ad = {}, {}, {}
+    for c in codes:
+        e = enrich(prices[c]).reindex(cal)
+        for k in fields:
+            cols[k][c] = e[k]
+        ne[c] = _days_to_next(_earn_dates(earnings.get(c, []), cal), cal)
+        dv = prices[c]["Dividends"]
+        exd = list(dv[dv > 0].index)
+        ex[c] = _days_to_next(exd, cal)
+        ad[c] = _cut_events(dv[dv > 0])
+    f = {k: pd.DataFrame(v, index=cal) for k, v in cols.items()}
+    f["Close_ff"] = f["Close"].ffill()
+    n225 = prices["^N225"]["Close"].reindex(cal).ffill()
+    vol20 = np.log(n225).diff().rolling(20).std() * np.sqrt(250)
+    weak = (n225 < n225.rolling(rules.regime_ma).mean()) | (vol20 > rules.regime_vol)
+    fd = fund.set_index("コード")
+    divd = {c: prices[c]["Dividends"][prices[c]["Dividends"] > 0].index for c in codes}
+    return Panel(cal, f, codes, pd.DataFrame(ne, index=cal), pd.DataFrame(ex, index=cal), ad, divd,
+                 fd["業種"].reindex(codes).fillna("?").where(lambda x: x.index != PARK, "ETF"), fd["ファンダ合格"].reindex(codes).fillna(False),
+                 weak.fillna(False))
+
+
+def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
+    f = p.f
+    c, lo = f["Close"], f["Low"]
+    b = rules.pullback_band
+    touch = (((lo - f["sma25"]).abs() <= b * f["sma25"]) | ((lo - f["sma75"]).abs() <= b * f["sma75"]))
+    touch = touch.astype(float).rolling(3, min_periods=1).max() > 0
+    sig = ((c > f["sma200"]) & touch & (c > f["sma75"] * (1 - b))
+           & (f["rsi"] >= rules.rsi_low) & (f["rsi"] <= rules.rsi_high)
+           & (f["cmf"] > 0) & (f["obv_slope"] > 0)            # 資金流入の確認
+           & (c > f["Open"])                                  # 反発の確認（陽線）
+           & (f["ret63"] <= rules.theme_3m_return)            # テーマ化した急騰株は除外
+           & (f["turnover"] >= rules.extra.get("min_turnover", 5e7)))
+    ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
+    return sig & ok.reindex(sig.columns).values
+
+
+# ------------------------------------------------------------------ 本体
+@dataclass
+class Holding:
+    nisa_sh: float = 0.0
+    nisa_cost: float = 0.0
+    tax_sh: float = 0.0
+    tax_cost: float = 0.0
+
+    @property
+    def shares(self):
+        return self.nisa_sh + self.tax_sh
+
+
+@dataclass
+class Swing:
+    code: str
+    shares: int
+    entry: float
+    stop: float
+    target: float
+    entry_i: int
+
+
+@dataclass
+class State:
+    core_cash: float = 0.0
+    swing_cash: float = 0.0
+    core: dict = field(default_factory=dict)
+    swings: dict = field(default_factory=dict)
+    nisa_used_year: float = 0.0
+    nisa_book: float = 0.0  # 生涯枠の使用額（売却で翌年復活）
+    nisa_freed: float = 0.0
+    tax_gain_year: float = 0.0  # 特定口座の年間 売買損益+配当（税引前）
+    contributed: float = 0.0
+    withdrawn: float = 0.0
+    taxes: float = 0.0
+
+
+def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) -> dict:
+    f = p.f
+    cal = p.cal
+    sig = swing_signals(p, rules)
+    O, H, L, C, CF = f["Open"], f["High"], f["Low"], f["Close"], f["Close_ff"]
+    rets = CF.pct_change(fill_method=None)
+    i0 = int(cal.searchsorted(pd.Timestamp(rules.start)))
+    i1 = len(cal) if end is None else int(cal.searchsorted(pd.Timestamp(end)))
+    s = State(core_cash=rules.initial_cash * rules.core_share,
+              swing_cash=rules.initial_cash * (1 - rules.core_share))
+    s.contributed = rules.initial_cash
+    pending_core = bool(rules.initial_cash)
+    pending_swing_entries: list = []
+    pending_exits: set = set()
+    pending_exits_reason: dict = {}
+    withdraw_flag = None
+    month_flag = None
+    month_start_eq = rules.initial_cash
+    peak = rules.initial_cash
+    halt_until = -1
+    block_month = None
+    log_daily, log_trades, log_rebal, log_month = [], [], [], []
+    inc = {"div_nisa": 0.0, "div_tax": 0.0, "gain_nisa": 0.0, "gain_tax": 0.0}
+
+    def px(code, i):
+        v = CF.iat[i, CF.columns.get_loc(code)]
+        return float(v) if v == v else 0.0
+
+    def equity(i):
+        v = s.core_cash + s.swing_cash
+        v += sum(h.shares * px(c, i) for c, h in s.core.items())
+        v += sum(w.shares * px(w.code, i) for w in s.swings.values())
+        return v
+
+    def no_cut(code, i) -> bool:
+        """5年以上配当していて、直近5年に減配なし、直近400日以内に配当あり."""
+        d = cal[i]
+        dd = p.div_dates[code]
+        past = dd[dd <= d]
+        if len(past) == 0 or past[0] > d - pd.Timedelta(days=365 * rules.no_cut_years) \
+                or past[-1] < d - pd.Timedelta(days=400):
+            return False
+        cuts = p.cut_dates[code]
+        return not ((cuts <= d) & (cuts > d - pd.Timedelta(days=365 * rules.no_cut_years))).any()
+
+    def core_eligible(i) -> list:
+        y, ya, r63 = f["yield"].iloc[i], f["yield_avg5"].iloc[i], f["ret63"].iloc[i]
+        ok = p.fund_ok & (y >= rules.yield_min) & (y >= ya * rules.buy_yield_ratio) & (r63 <= rules.theme_3m_return)
+        out = [c for c in ok[ok].index if c not in THEME_BLACKLIST and no_cut(c, i)]
+        return sorted(out, key=lambda c: -(y[c] / ya[c]))  # 自分の過去平均よりどれだけ割安か
+
+    def buy_core(code, amount, price, i):
+        nonlocal pending_core
+        if amount <= 0 or price <= 0:
+            return
+        price *= 1 + rules.slippage
+        h = s.core.setdefault(code, Holding())
+        room = max(0.0, min(rules.nisa_growth_annual - s.nisa_used_year,
+                            rules.nisa_growth_lifetime - s.nisa_book))
+        a_n = min(amount, room)
+        if a_n > 0:
+            h.nisa_sh += a_n / price
+            h.nisa_cost += a_n
+            s.nisa_used_year += a_n
+            s.nisa_book += a_n
+        a_t = amount - a_n
+        if a_t > 0:
+            h.tax_sh += a_t / price
+            h.tax_cost += a_t
+        s.core_cash -= amount
+        log_trades.append({"日付": cal[i], "区分": "待機ETF買" if code == PARK else "コア買", "コード": code, "金額": round(amount),
+                           "NISA": round(a_n), "価格": round(price, 1)})
+
+    def sell_core(code, price, i, why, value=None):
+        """value を指定すると一部売却（NISA分から先に売る: 値上がり益が非課税で、生涯枠も翌年復活）."""
+        h = s.core[code]
+        price *= 1 - rules.slippage
+        want = h.shares if value is None else min(h.shares, value / price)
+        sn = min(h.nisa_sh, want)
+        st = want - sn
+        cn = h.nisa_cost * (sn / h.nisa_sh) if h.nisa_sh else 0.0
+        ct = h.tax_cost * (st / h.tax_sh) if h.tax_sh else 0.0
+        g_n, g_t = sn * price - cn, st * price - ct
+        h.nisa_sh -= sn
+        h.nisa_cost -= cn
+        h.tax_sh -= st
+        h.tax_cost -= ct
+        if h.shares * price < 1000:
+            s.core.pop(code)
+        s.core_cash += want * price
+        s.nisa_freed += cn  # 翌年に生涯枠が復活
+        s.tax_gain_year += g_t
+        inc["gain_nisa"] += g_n
+        inc["gain_tax"] += g_t
+        if code != PARK:
+            log_trades.append({"日付": cal[i], "区分": f"コア売({why})", "コード": code,
+                               "金額": round(want * price), "損益": round(g_n + g_t), "価格": round(price, 1)})
+
+    def close_swing(code, price, i, why):
+        w = s.swings.pop(code)
+        price *= 1 - rules.slippage
+        g = (price - w.entry) * w.shares
+        s.swing_cash += price * w.shares
+        s.tax_gain_year += g
+        inc["gain_tax"] += g
+        log_trades.append({"日付": cal[i], "区分": f"スイング売({why})", "コード": code, "株数": w.shares,
+                           "金額": round(price * w.shares), "損益": round(g), "損益%": round((price / w.entry - 1) * 100, 2),
+                           "保有日数": i - w.entry_i, "価格": round(price, 1)})
+
+    def rebalance_core(i):
+        held = [c for c in s.core if c != PARK]
+        cands = core_eligible(i)
+        new = [c for c in cands if c not in held][:15]
+        win = rets.iloc[max(0, i - rules.cov_lookback):i]
+        win = win[[c for c in held + new if c in win]].dropna(axis=1, thresh=int(len(win) * 0.8)).fillna(0)
+        new = corr_filter([c for c in new if c in win], [h for h in held if h in win], win, rules.max_pair_corr)
+        names = [c for c in held if c in win] + new
+        ni = i + 1 if i + 1 < len(cal) else i
+        o = O.iloc[ni]
+
+        def opx(c):
+            return float(o[c]) if o[c] == o[c] else px(c, i)
+
+        tot_eq = equity(i)
+        core_val = s.core_cash + sum(h.shares * px(c, i) for c, h in s.core.items())
+        if names and core_val > 0:
+            win = win[names]
+            cov = ledoit_wolf(win)
+            mu = expected_returns(win, f["yield"].iloc[i][names])
+            scale = tot_eq / core_val  # 上限は総資産に対する比率なのでコア内の比率に換算
+            w = optimize(mu, cov, p.sector[names], rules.rf, min(1.0, rules.max_weight * scale),
+                         min(1.0, rules.max_sector * scale), rules.min_div_ratio)
+            # 上限超過分の削減（値上がりで膨らんだ銘柄・業種）
+            for c in held:
+                v = s.core[c].shares * px(c, i)
+                if v > (rules.max_weight + 0.05) * tot_eq:
+                    sell_core(c, opx(c), ni, "上限超過", v - rules.max_weight * tot_eq)
+            secv = pd.Series({c: s.core[c].shares * px(c, i) for c in s.core if c != PARK}, dtype=float)
+            for sec, v in secv.groupby(p.sector.reindex(secv.index)).sum().items():
+                if v > (rules.max_sector + 0.05) * tot_eq:
+                    top = secv[p.sector.reindex(secv.index) == sec].idxmax()
+                    sell_core(top, opx(top), ni, "業種上限", v - rules.max_sector * tot_eq)
+            cheap = set(cands)
+            deficits = {c: w[c] * core_val - (s.core[c].shares * px(c, i) if c in s.core else 0) for c in names}
+            deficits = {c: d for c, d in deficits.items() if d > 0 and c in cheap}
+            tot = sum(deficits.values())
+            park_val = s.core[PARK].shares * px(PARK, i) if PARK in s.core else 0.0
+            if tot > s.core_cash and park_val > 0:  # 待機ETFを売って割安株の購入資金に回す
+                sell_core(PARK, opx(PARK), ni, "待機解除", min(park_val, tot - s.core_cash))
+            budget = s.core_cash
+            for c, d in sorted(deficits.items(), key=lambda kv: -kv[1]):
+                amt = min(d, budget * d / tot)
+                if amt >= 3000:
+                    buy_core(c, amt, opx(c), ni)
+        # 余った資金は高配当ETFで待機
+        if s.core_cash >= 10000 and opx(PARK) > 0:
+            buy_core(PARK, s.core_cash, opx(PARK), ni)
+        # 毎回の評価: 総ポートフォリオ（コア+スイング）
+        allw = {c: h.shares * px(c, i) for c, h in s.core.items()}
+        for w_ in s.swings.values():
+            allw[w_.code] = allw.get(w_.code, 0) + w_.shares * px(w_.code, i)
+        allw = pd.Series(allw)
+        allw = allw[allw > 0]
+        if len(allw):
+            win2 = rets.iloc[max(0, i - rules.cov_lookback):i][allw.index].fillna(0)
+            m = metrics(allw, expected_returns(win2, f["yield"].iloc[i][allw.index]), ledoit_wolf(win2), rules.rf)
+            sec = p.sector.reindex(allw.index)
+            m.update({"日付": cal[i], "銘柄数": len(allw), "コア候補数": len(cands),
+                      "最大業種比率%": float(allw.groupby(sec).sum().max() / equity(i) * 100),
+                      "最大銘柄比率%": float(allw.max() / equity(i) * 100)})
+            log_rebal.append(m)
+
+    for i in range(i0, i1):
+        d = cal[i]
+        # ---- 年替わり: 税金精算と NISA 年間枠リセット
+        if i > i0 and cal[i - 1].year != d.year:
+            t = max(0.0, s.tax_gain_year) * rules.tax
+            s.taxes += t
+            s.swing_cash -= t
+            s.tax_gain_year = 0.0
+            s.nisa_used_year = 0.0
+            s.nisa_book -= s.nisa_freed
+            s.nisa_freed = 0.0
+        # ---- 寄付き: 前日に決めた売買
+        for code in list(pending_exits):
+            if code in s.core and O[code].iat[i] == O[code].iat[i]:
+                sell_core(code, float(O[code].iat[i]), i, pending_exits_reason.get(code, ""))
+            pending_exits.discard(code)
+        for code, stop_d, tgt_pct in pending_swing_entries:
+            o = O[code].iat[i]
+            if o != o or code in s.swings:
+                continue
+            eq_now = equity(i - 1)
+            o_f = float(o) * (1 + rules.slippage)
+            sh = math.floor(rules.risk_per_trade * eq_now / stop_d / rules.lot) * rules.lot
+            sh = min(sh, math.floor(rules.max_weight * eq_now / o_f / rules.lot) * rules.lot)
+            sh = min(sh, math.floor(s.swing_cash / o_f / rules.lot) * rules.lot)
+            if sh < rules.lot:
+                continue
+            s.swing_cash -= sh * o_f
+            s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i)
+            log_trades.append({"日付": d, "区分": "スイング買", "コード": code, "株数": sh,
+                               "金額": round(sh * o_f), "価格": round(o_f, 1)})
+        pending_swing_entries = []
+        # ---- 場中: 逆指値（損切り）と指値（利確）
+        for code, w in list(s.swings.items()):
+            o, h, l_ = O[code].iat[i], H[code].iat[i], L[code].iat[i]
+            if o != o:
+                continue
+            if o <= w.stop:
+                close_swing(code, float(o), i, "損切り(窓)")
+            elif l_ <= w.stop:
+                close_swing(code, w.stop, i, "損切り")
+            elif o >= w.target:
+                close_swing(code, float(o), i, "利確(窓)")
+            elif h >= w.target:
+                close_swing(code, w.target, i, "利確")
+        # ---- 配当（権利落ち日に計上。実際の入金は約3か月後だが簡略化）
+        dv = f["Dividends"].iloc[i]
+        for code, h in s.core.items():
+            v = dv.get(code, 0.0)
+            if v == v and v > 0:
+                s.core_cash += h.nisa_sh * v + h.tax_sh * v
+                s.tax_gain_year += h.tax_sh * v
+                inc["div_nisa"] += h.nisa_sh * v
+                inc["div_tax"] += h.tax_sh * v
+        for code, w in s.swings.items():
+            v = dv.get(code, 0.0)
+            if v == v and v > 0:
+                s.swing_cash += w.shares * v
+                s.tax_gain_year += w.shares * v
+                inc["div_tax"] += w.shares * v
+        # ---- 入金（給料日 = 25日以降の最初の営業日）
+        ym = (d.year, d.month)
+        if d.day >= 25 and month_flag != ym:
+            month_flag = ym
+            amt = rules.monthly_contribution + (rules.bonus_contribution if d.month in (6, 12) else 0)
+            s.core_cash += amt * rules.core_share
+            s.swing_cash += amt * (1 - rules.core_share)
+            s.contributed += amt
+            pending_core = True
+        eq = equity(i)
+        # ---- 月初: リスク管理の基準値
+        if i == i0 or cal[i - 1].month != d.month:
+            month_start_eq = eq
+            block_month = None
+            # 月次の所得集計（税引後）
+            log_month.append({"月": d.to_period("M"), **{k: v for k, v in inc.items()}})
+            for k in inc:
+                inc[k] = 0.0
+        peak = max(peak, eq)
+        if eq <= month_start_eq * (1 - rules.monthly_loss_limit) and month_start_eq > 0:
+            block_month = ym
+        if peak > 0 and eq <= peak * (1 - rules.dd_halt) and halt_until < i:
+            halt_until = i + rules.dd_halt_days
+        # ---- 引け後: スイングの手仕舞い判定（決算前・期限・資金流出）
+        for code, w in list(s.swings.items()):
+            ne = p.next_earn[code].iat[i]
+            c_ = C[code].iat[i]
+            if c_ != c_:
+                continue
+            why = None
+            if ne <= rules.earnings_exit_gap:
+                why = "決算前"
+            elif i - w.entry_i >= rules.time_stop_days:
+                why = "期限"
+            elif not rules.extra.get("no_flow_exit") and f["obv_slope"][code].iat[i] < 0 and f["cmf"][code].iat[i] < -0.05 and c_ > w.entry:
+                why = "資金流出"
+            if why and i + 1 < len(cal):
+                o_next = O[code].iat[i + 1]
+                if o_next == o_next:
+                    # 翌寄付きで売るのと同値なので、ここで翌日の寄付き約定として処理
+                    close_swing(code, float(o_next), i + 1, why)
+        # ---- 引け後: コアの売り判定（減配・割高）
+        for code in [c for c in s.core if c != PARK]:
+            y, ya = f["yield"][code].iat[i], f["yield_avg5"][code].iat[i]
+            if not no_cut(code, i):
+                pending_exits.add(code)
+                pending_exits_reason[code] = "減配"
+            elif y == y and ya == ya and y < ya * rules.sell_yield_ratio:
+                pending_exits.add(code)
+                pending_exits_reason[code] = "割高"
+        # ---- 引け後: コアの買い増し（入金のあった日）
+        if pending_core:
+            rebalance_core(i)
+            pending_core = False
+        # ---- 引け後: スイングの新規エントリー判定
+        cap = rules.max_swing_positions // (2 if p.regime_weak.iat[i] else 1)
+        if len(s.swings) < cap and block_month != ym and i >= halt_until and i + 1 < len(cal):
+            today = sig.iloc[i]
+            cands = [c for c in today[today].index if c not in s.swings
+                     and p.next_earn[c].iat[i] >= rules.earnings_entry_gap
+                     and p.days_to_exdiv[c].iat[i] > rules.exdiv_block_days]
+            cands.sort(key=lambda c: -f["cmf"][c].iat[i])
+            held = list(s.swings) + list(s.core)
+            win = rets.iloc[max(0, i - 120):i].fillna(0)
+            cands = corr_filter(cands, held, win, rules.max_pair_corr)
+            # 業種上限
+            secval = {}
+            for c, h in s.core.items():
+                secval[p.sector[c]] = secval.get(p.sector[c], 0) + h.shares * px(c, i)
+            for w in s.swings.values():
+                secval[p.sector[w.code]] = secval.get(p.sector[w.code], 0) + w.shares * px(w.code, i)
+            for c in cands[: cap - len(s.swings)]:
+                if secval.get(p.sector[c], 0) > rules.max_sector * eq:
+                    continue
+                cl, a = float(C[c].iat[i]), float(f["atr"][c].iat[i])
+                stop_d = min(rules.stop_atr * a, rules.stop_max_pct * cl)
+                tgt = float(np.clip(rules.target_atr * a / cl, rules.target_min_pct, rules.target_max_pct))
+                pending_swing_entries.append((c, stop_d, tgt))
+        # ---- お小遣いモード: 過去12か月の税引後所得が月3万を超えていれば引き出す
+        if withdraw and d.day >= 25 and withdraw_flag != ym and len(log_month) >= 13:
+            withdraw_flag = ym
+            net12 = _net_income(log_month[-12:], rules.tax)
+            if net12 / 12 >= rules.target_monthly_net:
+                take = min(rules.target_monthly_net, s.swing_cash + s.core_cash)
+                from_sw = min(take, s.swing_cash)
+                s.swing_cash -= from_sw
+                s.core_cash -= take - from_sw
+                s.withdrawn += take
+        log_daily.append({"日付": d, "月": ym, "総資産": equity(i), "入金累計": s.contributed,
+                          "引出累計": s.withdrawn, "税金累計": s.taxes, "コア": sum(h.shares * px(c, i) for c, h in s.core.items()),
+                          "スイング": sum(w.shares * px(w.code, i) for w in s.swings.values()),
+                          "現金": s.core_cash + s.swing_cash, "NISA生涯使用": s.nisa_book})
+    log_month.append({"月": cal[i1 - 1].to_period("M") + 1, **inc})
+    daily = pd.DataFrame(log_daily).set_index("日付")
+    months = pd.DataFrame(log_month)
+    # log_month[k] は「その月の前月分」の集計なので1か月ずらす
+    months["月"] = months["月"] - 1
+    months = months.iloc[1:].set_index("月")
+    months["税引後所得"] = _monthly_net(months, rules.tax)
+    return {"daily": daily, "trades": pd.DataFrame(log_trades), "rebal": pd.DataFrame(log_rebal),
+            "months": months, "state": s}
+
+
+def _net_income(rows: list, tax: float) -> float:
+    m = pd.DataFrame(rows)
+    taxable = m["div_tax"].sum() + m["gain_tax"].sum()
+    return m["div_nisa"].sum() + m["gain_nisa"].sum() + (taxable * (1 - tax) if taxable > 0 else taxable)
+
+
+def _monthly_net(m: pd.DataFrame, tax: float) -> pd.Series:
+    taxable = m["div_tax"] + m["gain_tax"]
+    return m["div_nisa"] + m["gain_nisa"] + np.where(taxable > 0, taxable * (1 - tax), taxable)
+
+
+# ------------------------------------------------------------------ ベンチマーク
+def benchmark(prices: dict, ticker: str, rules: Rules, cal: pd.DatetimeIndex) -> pd.Series:
+    """同じ入金スケジュールで ETF を毎月買うだけの場合（NISA優先・分配金再投資）."""
+    df = prices[ticker].reindex(cal)
+    o, c, dv = df["Open"], df["Close"].ffill(), df["Dividends"].fillna(0)
+    i0 = int(cal.searchsorted(pd.Timestamp(rules.start)))
+    cash, sh_n, sh_t, used_y, book = rules.initial_cash, 0.0, 0.0, 0.0, 0.0
+    flag, out = None, {}
+    for i in range(i0, len(cal)):
+        d = cal[i]
+        if i > i0 and cal[i - 1].year != d.year:
+            used_y = 0.0
+        if dv.iat[i] > 0:
+            cash += sh_n * dv.iat[i] + sh_t * dv.iat[i] * (1 - rules.tax)
+        if d.day >= 25 and flag != (d.year, d.month):
+            flag = (d.year, d.month)
+            cash += rules.monthly_contribution + (rules.bonus_contribution if d.month in (6, 12) else 0)
+        if cash > 1000 and o.iat[i] == o.iat[i]:
+            pr = o.iat[i] * (1 + rules.slippage)
+            room = max(0.0, min(rules.nisa_growth_annual - used_y, rules.nisa_growth_lifetime - book))
+            a_n = min(cash, room)
+            sh_n += a_n / pr
+            sh_t += (cash - a_n) / pr
+            used_y += a_n
+            book += a_n
+            cash = 0.0
+        out[d] = cash + (sh_n + sh_t) * (c.iat[i] if c.iat[i] == c.iat[i] else 0)
+    return pd.Series(out)
+
+
+def stats(daily_equity: pd.Series, flows: pd.Series, rf: float) -> dict:
+    """入出金を除いた時間加重リターンで評価."""
+    eq = daily_equity
+    fl = flows.reindex(eq.index).fillna(0)
+    prev = eq.shift()
+    r = ((eq - fl) / prev - 1).where(prev > 0).dropna()
+    r = r[np.isfinite(r)]
+    m = (1 + r).resample("ME").prod() - 1
+    nav = (1 + r).cumprod()
+    yrs = len(r) / 245
+    cagr = nav.iloc[-1] ** (1 / yrs) - 1 if yrs > 0 else np.nan
+    vol = r.std() * np.sqrt(245)
+    dd = (nav / nav.cummax() - 1).min()
+    return {"年率リターン%": cagr * 100, "年率ボラ%": vol * 100,
+            "シャープ": (cagr - rf) / vol if vol > 0 else np.nan,
+            "最大下落%": dd * 100, "月次勝率%": (m > 0).mean() * 100, "月次リターン": m}
