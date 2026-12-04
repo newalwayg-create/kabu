@@ -486,7 +486,10 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             base_amt = rules.contrib_first_amount if months_paid < rules.contrib_first_months else rules.monthly_contribution
             months_paid += 1
             amt = base_amt + (rules.bonus_contribution if d.month in (6, 12) else 0)
-            if rules.flex_swing:
+            if rules.flex_swing and months_paid <= rules.extra.get("swing_only_months", 0):
+                # スイング先行: 最初のNか月はコアに回さず、全額スイング資金として持ち続ける
+                s.swing_cash += amt
+            elif rules.flex_swing:
                 # 状況で決める: 前月の待機資金でスイングに使われなかった分はコアへ回し、今月分は全額スイング待機
                 s.core_cash += max(0.0, s.swing_cash)
                 s.swing_cash = min(0.0, s.swing_cash) + amt
