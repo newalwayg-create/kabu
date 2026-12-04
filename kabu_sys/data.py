@@ -133,3 +133,21 @@ def get_all(refresh: bool = False, earnings_for: list | None = None):
             save_cached("earnings", ed)
     prices = {k: clean(v) for k, v in prices.items()}
     return u, prices, ed
+
+
+def world_index(fee: float = 0.0006) -> pd.Series:
+    """全世界株式（オルカン相当）の円建て指数: ACWI（配当込み）× ドル円 − 信託報酬."""
+    import numpy as np
+    import yfinance as yf
+
+    cached = load_cached("world_index")
+    if cached is not None:
+        return cached
+    d = yf.download(["ACWI", "JPY=X"], start="2013-01-01", auto_adjust=True, progress=False)["Close"]
+    d.index = pd.to_datetime(d.index).tz_localize(None)
+    d = d.ffill().dropna()
+    idx = d["ACWI"] * d["JPY=X"]
+    days = (idx.index - idx.index[0]).days.values
+    idx = idx * np.exp(-fee * days / 365)
+    save_cached("world_index", idx)
+    return idx

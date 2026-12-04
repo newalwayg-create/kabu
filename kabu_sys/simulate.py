@@ -16,7 +16,7 @@ import pandas as pd  # noqa: E402
 
 from . import backtest as B  # noqa: E402
 from .config import OUT, Rules  # noqa: E402
-from .data import get_all  # noqa: E402
+from .data import get_all, world_index  # noqa: E402
 from .fundamentals import fetch_all, screen  # noqa: E402
 from .listing import fetch_listing  # noqa: E402
 from .portfolio import expected_returns, ledoit_wolf, metrics, optimize  # noqa: E402
@@ -167,6 +167,11 @@ def run_all():
     main["trades"].to_csv(OUT / "trades.csv", index=False, encoding="utf-8-sig")
     main["rebal"].to_csv(OUT / "rebalance_metrics.csv", index=False, encoding="utf-8-sig")
 
+    # ---- 計画（毎月5万円 = 個別4万＋つみたて1万）。スイングは⑥（流出業種を避ける）で実施
+    plan_swing = "⑥S株＋業種流出中を避けるだけ"
+    core_cfg = {k: v for k, v in alloc[main_key].items() if k not in ("core_share", "max_swing_positions")}
+    plan_md, plan = plan_section(P, base, core_cfg, sw_variants[plan_swing], plan_swing)
+
     # ---- 3. 新卒シナリオ（過去に当てはめ）: 最初4か月10万円 → 以後5万円
     cfg = alloc[main_key]
     rp_rows, replay = [], {}
@@ -224,6 +229,7 @@ def run_all():
         f"作成: {pd.Timestamp.today():%Y-%m-%d}　データ: Yahoo!ファイナンス（日足〜{P.cal[-1]:%Y-%m-%d}）　"
         f"対象: 東証プライム・スタンダードの時価総額300億円以上 {len(P.codes)}銘柄（ファンダ合格 {int(fund['ファンダ合格'].sum())}）　業種: 東証33業種",
         "",
+        *plan_md,
         "## 1. スイングはなぜ稼げなかったか（旧ルール）",
         "",
         old.round(2).to_markdown(),
@@ -237,7 +243,7 @@ def run_all():
         swt.round(2).to_markdown(),
         "",
         ("前半・後半の両方でプラスになった案: **" + "、".join(swing_ok) + "**。採用は最初の1つ。"
-         if swing_ok else "**前半・後半の両方でプラスになった案はなかった。** スイングは今のところ採用しない（コアのみで運用し、スイングは記録だけ付ける）。"),
+         if swing_ok else "**前半・後半の両方でプラスになった案はなかった。** スイングは続けるが、前半の損失が最も小さく後半も安定していた⑥を使い、1回の損失を総資産の1%に抑えて実績を記録する。30回分の実績で勝ち負けを確かめてから比率を変える。"),
         "",
         "## 2. 配分とリスク（元手500万円・2017年7月〜・入金なし・ETFは保有しない）",
         "",
@@ -299,7 +305,133 @@ def run_all():
     ]
     (OUT / "report.md").write_text("\n".join(md), encoding="utf-8")
     return {"swt": swt, "old": old, "old_exit": old_exit, "tab": tab, "dd": dd, "rp": rp, "mct": mct,
-            "main_key": main_key, "swing_ok": swing_ok}
+            "main_key": main_key, "swing_ok": swing_ok, "plan": plan}
+
+
+PLAN_IND, PLAN_IDX = 40_000, 10_000  # 1年目: 個別4万（スイング優先→残りコア）＋つみたて枠1万
+
+
+def index_sleeve(cal: pd.DatetimeIndex, idx: pd.Series, monthly: float, start: str) -> pd.Series:
+    """つみたて投資枠: 給料日（25日以降の最初の営業日）に全世界株式を買う。NISAなので非課税."""
+    px = idx.reindex(cal.union(idx.index)).ffill().reindex(cal)
+    units, out, flag = 0.0, {}, None
+    for d in cal[cal >= pd.Timestamp(start)]:
+        if d.day >= 25 and flag != (d.year, d.month):
+            flag = (d.year, d.month)
+            units += monthly / px[d]
+        out[d] = units * px[d]
+    return pd.Series(out)
+
+
+def plan_section(P, base, core_cfg, swing_cfg, swing_name) -> tuple[list, dict]:
+    """あなたの計画: 毎月5万円 = 個別4万（シグナルがあればスイング、残りは次の給料日にコアへ）＋つみたて1万."""
+    r = dataclasses.replace(base, monthly_contribution=PLAN_IND, flex_swing=True, **core_cfg, **swing_cfg)
+    res = B.run(P, r)
+    d = res["daily"]
+    idx = world_index()
+    ix = index_sleeve(P.cal, idx, PLAN_IDX, base.start)
+    tot = d["総資産"] + ix.reindex(d.index).ffill().fillna(0)
+    contrib = d["入金累計"] + PLAN_IDX * (d["入金累計"] / PLAN_IND)
+    mon = pd.DataFrame({"総資産": tot, "入金累計": contrib}).resample("ME").last()
+    gain12 = (mon["総資産"].diff() - mon["入金累計"].diff()).rolling(12).mean()
+    inc12 = res["months"]["税引後所得"].rolling(12).mean()
+    tr = res["trades"]
+    sw = swing_table(tr)
+    n_sw_buy = int((tr["区分"] == "スイング買").sum()) if len(tr) else 0
+    rows = []
+    for st_ in base.stages:
+        h1 = inc12[inc12 >= st_]
+        h2 = gain12[gain12 >= st_]
+        rows.append({"目標": f"月{st_ // 10000}万円", "配当+確定益で到達": str(h1.index[0]) if len(h1) else "未到達",
+                     "資産の増加(つみたて含む)で到達": h2.index[0].strftime("%Y-%m") if len(h2) else "未到達"})
+    reach = pd.DataFrame(rows).set_index("目標")
+    yr = pd.DataFrame({"年末の総資産(万円)": tot.resample("YE").last() / 1e4,
+                       "うち個別株": d["総資産"].resample("YE").last() / 1e4,
+                       "うちつみたて": ix.resample("YE").last() / 1e4,
+                       "入金累計(万円)": contrib.resample("YE").last() / 1e4,
+                       "その年の配当+確定益(万円・税引後)": res["months"]["税引後所得"].groupby(
+                           res["months"].index.year).sum().reindex(d.index.year.unique()).values / 1e4})
+    yr.index = yr.index.year
+
+    # 将来: 個別（固定資金での月次リターン）とつみたて（全世界株）を同じ月で並べ替え
+    fx = B.run(P, dataclasses.replace(base, initial_cash=FIXED, monthly_contribution=0, core_share=0.8,
+                                      **core_cfg, **swing_cfg))
+    m_ind = B.stats(fx["daily"]["総資産"], _flows(fx["daily"]), base.rf)["月次リターン"]
+    m_idx = idx.resample("ME").last().pct_change().reindex(m_ind.index).fillna(0)
+    a_ind = (1 + m_ind).prod() ** (12 / len(m_ind)) - 1
+    a_idx = (1 + m_idx).prod() ** (12 / len(m_idx)) - 1
+    blend = 0.8 * a_ind + 0.2 * a_idx
+    rng = np.random.default_rng(1)
+    n, months, L = 4000, 180, len(m_ind)
+    caps = np.zeros((n, months))
+    ri, rx = m_ind.values, m_idx.values
+    for k in range(n):
+        ci = cx = 0.0
+        m = 0
+        while m < months:
+            s0 = rng.integers(0, L - 12)
+            for j in range(12):
+                if m >= months:
+                    break
+                ci = ci * (1 + ri[s0 + j]) + PLAN_IND
+                cx = cx * (1 + rx[s0 + j]) + PLAN_IDX
+                caps[k, m] = ci + cx
+                m += 1
+    mc_rows = []
+    for lab, ann, sh in [(f"過去並み(年{blend * 100:.1f}%)", blend, 0.0), ("控えめ(年5%)", 0.05, None)]:
+        c = caps
+        if sh is None:  # 控えめ: 年5%で増える前提の決定的な計算
+            c = np.array([[sum(5e4 * (1.05 ** (1 / 12)) ** (m - t) for t in range(m + 1)) for m in range(months)]])
+        row = {"前提": lab}
+        for st_ in base.stages:
+            need = st_ * 12 / ann
+            hit = (c >= need).argmax(axis=1).astype(float)
+            hit[~(c >= need).any(axis=1)] = np.nan
+            row[f"月{st_ // 10000}万 必要元本(万円)"] = need / 1e4
+            row[f"月{st_ // 10000}万 到達年数"] = np.nanmedian((hit + 1) / 12)
+        row["3年後の資産(万円)"] = np.median(c[:, 35]) / 1e4
+        row["5年後の資産(万円)"] = np.median(c[:, 59]) / 1e4
+        mc_rows.append(row)
+    mc = pd.DataFrame(mc_rows).set_index("前提")
+
+    fig, ax = plt.subplots(figsize=(10, 4.2))
+    ax.stackplot(d.index, d["総資産"] / 1e4, ix.reindex(d.index).ffill().fillna(0) / 1e4,
+                 labels=["個別株（コア＋スイング）", "つみたて（全世界株）"], colors=[BLUE, "#9fc5f0"], alpha=0.9)
+    ax.plot(contrib / 1e4, color=DARK, lw=1, ls="--", label="入金累計")
+    ax.set_title("毎月5万円（個別4万＋つみたて1万）を2017年7月から続けた場合")
+    ax.set_ylabel("万円")
+    ax.legend(fontsize=8, frameon=False, loc="upper left")
+    fig.tight_layout()
+    fig.savefig(OUT / "plan.png", dpi=130)
+    plt.close(fig)
+
+    md = [
+        "## 0. あなたの計画: 毎月5万円 = 個別株4万＋つみたて投資枠1万",
+        "",
+        "- **個別4万円**: 給料日にスイング用に置く → 次の給料日までにスイングの買いシグナルが出れば使う → 使われなかった分は次の給料日にコア（高配当株）へ。",
+        f"- **スイングのルール**: {swing_name}（S株、終値判定→翌寄付き売買）。コアはベータ上限0.7、33業種の資金流出中は買わない。",
+        "- **つみたて1万円**: NISAつみたて投資枠で全世界株式（オルカン相当。ACWI×ドル円−信託報酬0.06%で代用）。",
+        "",
+        "### 2017年7月から続けていたら",
+        "",
+        yr.round(1).to_markdown(),
+        "",
+        reach.to_markdown(),
+        "",
+        f"この期間のスイング: 買い {n_sw_buy}回",
+        "",
+        sw.round(2).to_markdown(),
+        "",
+        "![計画の推移](plan.png)",
+        "",
+        "### これから（4月入社・元手0円・毎月5万円を続けた場合）",
+        "",
+        f"個別株 年{a_ind * 100:.1f}%・全世界株 年{a_idx * 100:.1f}%（いずれも過去の実績、税引後）を8:2で合わせた想定と、控えめ（年5%）の想定。",
+        "",
+        mc.round(1).to_markdown(),
+        "",
+    ]
+    return md, {"yr": yr, "reach": reach, "sw": sw, "mc": mc, "n_sw_buy": n_sw_buy, "a_ind": a_ind, "a_idx": a_idx}
 
 
 def _swing_diag(old, ex) -> list:
@@ -473,7 +605,7 @@ def theme_list(fund) -> str:
 
 RULES_MD = """| 区分 | ルール |
 |---|---|
-| 資金 | 給料日に入金（最初の4か月は10万円、以後は毎月の額）。生活防衛資金（生活費3か月分・約50万円）は投資と別に確保 |
+| 資金 | 毎月5万円 = 個別株4万＋つみたて投資枠1万（全世界株式の投信）。個別4万は給料日にスイング待機 → 使われなかった分は次の給料日にコアへ。生活防衛資金（約50万円）は別に確保 |
 | 口座 | コア=NISA成長投資枠を優先／スイング=特定口座。どちらもS株（単元未満株）で可 |
 | 対象 | 東証プライム・スタンダード、時価総額300億円以上（全保連・椿本チエインのような中型株を含む）。業種は東証33業種 |
 | テーマ株除外 | ①主力事業が半導体・サイバー・AI・量子・宇宙・防衛・データセンター・暗号資産（四季報の特色の冒頭で判定）＋手動リスト ②業績が伴わない（赤字・PER40倍超） ③急に話題（売買代金が平常の3倍＋3か月で+30% → 120営業日除外） |

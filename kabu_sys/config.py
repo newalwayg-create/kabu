@@ -121,5 +121,6 @@ class Rules:
     contrib_first_amount: float = 0
     max_beta: float | None = None         # コアのベータ上限（下落を浅くする試算用）
     stages: tuple = (10_000, 20_000, 30_000)  # 月1万→2万→3万の段階目標
+    flex_swing: bool = False              # 入金は全額スイング待機 → 次の給料日まで使われなかった分はコアへ
 
     extra: dict = field(default_factory=dict)
