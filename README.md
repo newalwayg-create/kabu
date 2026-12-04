@@ -63,7 +63,13 @@ NY市場は東京の引け後に開き、日本時間の翌朝に閉まります
 python -m kabu_sys simulate   # バックテスト＋新卒シナリオ＋将来のモンテカルロ → output/kabu_sys/report.md
 python -m kabu_sys screen     # 今月の候補（コアの割安銘柄・スイングのシグナル）
 python -m kabu_sys refresh    # 株価・決算日・財務データを取り直す
+python -m kabu_sys log buy 7606 2533 4 --stop 2420   # 売買を記録（買った時点の状況も自動記録）
+python -m kabu_sys log sell 7606 2690 --reason 利確
+python -m kabu_sys review     # 1トレードごとの振り返り（R倍数・MAE/MFE・条件別の成績・改善の仮説）
+python -m kabu_sys lab        # 改善の仮説を過去データの前半・後半で検証
 ```
+
+振り返りの進め方（毎回・毎週・毎月・3か月ごと）は `journal/README.md`。
 
 | ファイル | 内容 |
 |---|---|
@@ -74,3 +80,7 @@ python -m kabu_sys refresh    # 株価・決算日・財務データを取り直
 | `portfolio.py` | Ledoit-Wolf共分散、シャープレシオ・分散比率・実効銘柄数、制約付き最適化 |
 | `backtest.py` | 日次バックテスト（NISA枠、年末の税金計算、逆指値、決算またぎ禁止、地合い・損失制限） |
 | `simulate.py` | レポート作成（ウォークフォワード・モンテカルロ・今月の候補） |
+| `listing.py` | 東証の全銘柄一覧（33業種・市場区分・時価総額・特色） |
+| `journal.py` | 売買の記録と、買った時点の状況の自動記録 |
+| `review.py` | R倍数・MAE/MFE・期待値の信頼区間・条件別の成績・改善の仮説 |
+| `lab.py` | 仮説の検証（前半・後半の両方で改善したものだけ採用候補） |

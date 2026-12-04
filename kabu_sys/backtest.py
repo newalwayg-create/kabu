@@ -147,6 +147,9 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
     # データ初日が取得開始日付近なら「昔から上場」とみなす（上場日の代わり）
     t0 = min(v.index[0] for v in prices.values()) + pd.Timedelta(days=45)
     first = {c: (prices[c].index[0] if prices[c].index[0] > t0 else pd.Timestamp("1990-01-01")) for c in codes}
+    from .data import save_cached
+    save_cached("sector_flow", {"score": score, "rs20": rs20, "inflow": inflow, "outflow": outflow,
+                                "sector": sector, "buzz_last": buzz.iloc[-1]})  # 売買記録の自動入力に使う
     return Panel(cal, f, codes, pd.DataFrame(ne, index=cal), pd.DataFrame(ex, index=cal), ad, divd,
                  sector, fd["ファンダ合格"].reindex(codes).fillna(False), weak.fillna(False),
                  first, score, rs20, inflow, outflow, buzz, mkt)
@@ -445,7 +448,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i,
                                    atr=stop_d / rules.stop_atr, high=o_f)
             log_trades.append({"日付": d, "区分": "スイング買", "コード": code, "株数": sh,
-                               "金額": round(sh * o_f), "価格": round(o_f, 1)})
+                               "金額": round(sh * o_f), "価格": round(o_f, 1),
+                               "損切り": round(o_f - stop_d, 1), "目標": round(o_f * (1 + tgt_pct), 1)})
         pending_swing_entries = []
         # ---- 場中: 逆指値（損切り）と指値（利確）。S株は逆指値が使えないので引け後に判定
         for code, w in list(s.swings.items()) if not rules.s_kabu else []:
@@ -548,6 +552,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             pending_core = False
         # ---- 引け後: スイングの新規エントリー判定
         cap = rules.max_swing_positions // (2 if p.regime_weak.iat[i] else 1)
+        if rules.extra.get("block_weak") and p.regime_weak.iat[i]:
+            cap = 0
         if len(s.swings) < cap and block_month != ym and i >= halt_until and i + 1 < len(cal):
             today = sig.iloc[i]
             cands = [c for c in today[today].index if c not in s.swings

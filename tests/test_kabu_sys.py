@@ -83,3 +83,18 @@ def test_schedule_first_months_and_bonus():
     s = schedule(4, 100_000, 50_000, bonus=100_000, months=14)
     assert s[:4] == [100_000, 100_000, 200_000, 100_000]  # 6月(m=2)はボーナス
     assert s[4] == 50_000 and s[8] == 150_000 and s[12] == 50_000
+
+
+def test_review_r_multiple_and_mae_mfe():
+    from kabu_sys.review import enrich_trades, summary
+    idx = pd.bdate_range("2024-01-01", periods=30)
+    px = pd.DataFrame({"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0}, idx)
+    px.loc[idx[3], "Low"] = 96.0   # 保有中に -4（-0.8R）
+    px.loc[idx[5], "High"] = 112.0  # 保有中に +12（+2.4R）
+    t = pd.DataFrame([{"id": 1, "コード": "X", "買日": idx[1], "買値": 100.0, "損切り": 95.0,
+                       "売日": idx[8], "売値": 110.0, "売却理由": "利確", "ルール通り": "yes"}])
+    e = enrich_trades(t, lambda c: px)
+    assert abs(e["R"].iloc[0] - 2.0) < 1e-9
+    assert abs(e["MAE_R"].iloc[0] + 0.8) < 1e-9 and abs(e["MFE_R"].iloc[0] - 2.4) < 1e-9
+    s = summary(e)
+    assert s["回数"] == 1 and s["勝率%"] == 100
