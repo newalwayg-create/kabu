@@ -72,4 +72,5 @@ def enrich(df: pd.DataFrame) -> pd.DataFrame:
     y = d["yield"].where(d["ttm_div"] > 0)
     d["yield_avg5"] = y.rolling(250 * 5, min_periods=250 * 2).mean()
     d["turnover"] = (c * d["Volume"]).rolling(20).mean()
+    d["turn_ratio"] = d["turnover"] / (c * d["Volume"]).rolling(120).mean()
     return d

@@ -32,6 +32,9 @@ THEME_BLACKLIST = set(
     "9984".split()                                 # 投資会社（AI テーマ連動）
 )
 
+# テーマ判定から外したい銘柄（特色の冒頭に「半導体」等があっても本業は別、と判断したもの）
+THEME_WHITELIST: set = set()
+
 # 自己資本比率・営業CFの基準が当てはまらない業種（銀行・保険・証券・リース・信販）
 FINANCIAL_CODES = set(
     "7180 8306 8316 8411 8381 8331 8354 8424 8425 8566 8584 8591 8593 8601 8604 "
@@ -102,5 +105,21 @@ class Rules:
     dd_halt_days: int = 20
     regime_ma: int = 200                  # 地合い: 日経平均が200日線割れ → スイング枠半分
     regime_vol: float = 0.30              # 日経平均の20日実現ボラ>30% → スイング枠半分
+
+    # ---- 追加（第2版）
+    use_park_etf: bool = False            # ETFは持たない（割安株がない間は現金で待つ）
+    s_kabu: bool = True                   # S株（単元未満株）で売買。逆指値は使えないので終値で判定→翌寄付きで約定
+    trail: bool = False                   # トレーリングストップ（+1ATRで建値に、以後は高値−2ATR）
+    trail_atr: float = 2.0
+    sector_flow_swing: str = "inflow"     # スイング: off / not_outflow / inflow（33業種の資金流入業種だけ）
+    sector_flow_core: bool = True         # コア: 資金流出中の業種は流出が止まるまで買わない
+    sector_flow_exit: bool = False        # スイング: 業種が資金流出に転じたら手仕舞い
+    buzz_turnover_ratio: float = 3.0      # 「急に話題」: 売買代金(20日)が過去120日平均の3倍
+    buzz_ret63: float = 0.30              #   かつ 3か月で+30%以上 → 以後120営業日は除外
+    min_div_years_new: float = 2.0        # 上場5年未満は「上場来無減配・2年以上配当」で可（全保連など）
+    contrib_first_months: int = 0         # 最初のNか月だけ入金額を変える（例: 4か月は10万円）
+    contrib_first_amount: float = 0
+    max_beta: float | None = None         # コアのベータ上限（下落を浅くする試算用）
+    stages: tuple = (10_000, 20_000, 30_000)  # 月1万→2万→3万の段階目標
 
     extra: dict = field(default_factory=dict)

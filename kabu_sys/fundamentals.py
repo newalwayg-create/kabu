@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 
-from .config import FINANCIAL_CODES, THEME_BLACKLIST, Rules
+from .config import FINANCIAL_CODES, THEME_BLACKLIST, THEME_WHITELIST, Rules
 from .data import load_cached, save_cached
 
 
@@ -78,16 +78,17 @@ def fetch_one(code: str) -> dict:
 
     t = yf.Ticker(f"{code}.T")
     inc, bs, cf = _get(lambda: t.income_stmt), _get(lambda: t.balance_sheet), _get(lambda: t.cashflow)
-    info = _get(lambda: t.info) or {}
     ni = _row(inc, "Net Income Common Stockholders", "Net Income")
     op = _row(inc, "Operating Income", "Pretax Income")
     eq = _row(bs, "Stockholders Equity")
     ta = _row(bs, "Total Assets")
     ocf = _row(cf, "Operating Cash Flow")
     divpaid = _row(cf, "Cash Dividends Paid", "Common Stock Dividend Paid")
-    r = {"コード": code, "業種": info.get("sector") or "", "業種詳細": info.get("industry") or "",
-         "PER": info.get("trailingPE"), "PBR": info.get("priceToBook"),
-         "時価総額億": (info.get("marketCap") or np.nan) / 1e8}
+    eps = _row(inc, "Diluted EPS", "Basic EPS")
+    shares = _row(bs, "Ordinary Shares Number", "Share Issued")
+    r = {"コード": code, "EPS": eps.iloc[-1] if len(eps) else np.nan,
+         "BPS": (eq.iloc[-1] / shares.iloc[-1]) if len(eq) and len(shares) and shares.iloc[-1] > 0 else np.nan,
+         "取得期数": len(ni)}
     if len(ni) and len(eq):
         base = eq.iloc[-1] if len(eq) < 2 else (eq.iloc[-1] + eq.iloc[-2]) / 2
         r["ROE%"] = ni.iloc[-1] / base * 100 if base > 0 else np.nan
@@ -100,24 +101,53 @@ def fetch_one(code: str) -> dict:
 
 
 def fetch_all(codes, refresh=False) -> pd.DataFrame:
-    df = None if refresh else load_cached("fundamentals")
-    if df is None:
+    """未取得の銘柄だけ取りに行き、途中経過も保存する（件数が多いため）."""
+    df = None if refresh else load_cached("fundamentals_v2")
+    have = set() if df is None else set(df["コード"])
+    miss = [c for c in codes if c not in have]
+    rows = [] if df is None else df.to_dict("records")
+    for k in range(0, len(miss), 80):
         with ThreadPoolExecutor(4) as ex:
-            df = pd.DataFrame(list(ex.map(fetch_one, codes)))
-        save_cached("fundamentals", df)
-    return df
+            rows += list(ex.map(fetch_one, miss[k:k + 80]))
+        save_cached("fundamentals_v2", pd.DataFrame(rows))
+    df = pd.DataFrame(rows)
+    return df[df["コード"].isin(codes)].reset_index(drop=True)
 
 
-def screen(df: pd.DataFrame, rules: Rules) -> pd.DataFrame:
+THEME_WORDS = ["半導体", "サイバー", "情報セキュリティ", "生成ＡＩ", "生成AI", "ＡＩ", "AI", "量子", "宇宙", "防衛",
+               "データセンター", "暗号資産", "仮想通貨", "ブロックチェーン", "メタバース", "ドローン", "核融合"]
+
+
+def screen(df: pd.DataFrame, rules: Rules, listing: pd.DataFrame | None = None,
+           last_price: pd.Series | None = None) -> pd.DataFrame:
+    """ファンダ選別。業種は東証33業種、PER・PBR は直近株価と年次決算から計算."""
+    from .listing import FINANCIAL_SECTORS
     d = df.copy()
-    fin = d["コード"].isin(FINANCIAL_CODES)
+    if listing is not None:
+        li = listing.set_index("コード")
+        d["銘柄"] = d["コード"].map(li["銘柄"])
+        d["業種"] = d["コード"].map(li["業種33"]).fillna("?")
+        d["特色"] = d["コード"].map(li["特色"]).fillna("")
+        d["時価総額億"] = d["コード"].map(li["時価総額億"])
+    else:
+        d["業種"] = d.get("業種", "?")
+        d["特色"] = ""
+    px = d["コード"].map(last_price) if last_price is not None else np.nan
+    d["PER"] = np.where(d["EPS"] > 0, px / d["EPS"], np.nan)
+    d["PBR"] = np.where(d["BPS"] > 0, px / d["BPS"], np.nan)
+    fin = d["業種"].isin(FINANCIAL_SECTORS) | d["コード"].isin(FINANCIAL_CODES)
     d["金融"] = fin
-    d["テーマ除外"] = d["コード"].isin(THEME_BLACKLIST) | (d["PER"].astype(float) > rules.per_max_theme)
+    # テーマ株: ①テーマ語を含む事業 ②手動リスト ③業績が伴わない（赤字・PER40倍超）
+    #           （SNSで急に話題になる動きは、出来高急増＋急騰として売買時点で別途除外）
+    # 特色（会社四季報の要約）の冒頭＝主力事業にテーマ語がある銘柄。本文の途中で触れているだけなら対象外
+    head = d["特色"].str.replace("【特色】", "", regex=False).str[:22]
+    kw = head.apply(lambda t: any(w in t for w in THEME_WORDS)) & ~d["コード"].isin(THEME_WHITELIST)
+    d["テーマ語"] = kw
+    d["テーマ除外"] = kw | d["コード"].isin(THEME_BLACKLIST) | (d["PER"] > rules.per_max_theme) | (d["EPS"] <= 0)
     ok = (d["ROE%"] >= rules.roe_min) & d["営業増益"] & ~d["テーマ除外"]
     ok &= d["配当性向%"].isna() | (d["配当性向%"] <= rules.payout_max)
     nonfin = (d["自己資本比率%"] >= rules.equity_ratio_min) & d["営業CF全期プラス"] & (d["Fスコア"] >= rules.piotroski_min)
     d["ファンダ合格"] = ok & (fin | nonfin)
-    # 割安度（参考・live用）: 業種中央値以下の PER、PBR 1.5 以下
     med = d.groupby("業種")["PER"].transform("median")
     d["割安(PER≦業種中央値&PBR≦1.5)"] = (d["PER"] <= med) & (d["PBR"] <= 1.5)
     return d

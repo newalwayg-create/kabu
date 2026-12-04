@@ -64,3 +64,22 @@ def test_days_to_next():
     cal = pd.bdate_range("2021-01-01", periods=10)
     d = B._days_to_next([cal[3], cal[7]], cal)
     assert list(d[:5]) == [3, 2, 1, 0, 3]
+
+
+def test_optimize_beta_cap():
+    r = _rets(k=6)
+    cov = ledoit_wolf(r)
+    mu = pd.Series(np.linspace(0.12, 0.02, 6), r.columns)  # 高ベータ銘柄ほど期待リターンが高い
+    betas = pd.Series(np.linspace(1.4, 0.4, 6), r.columns)
+    sec = pd.Series(list("ABCDEF"), r.columns)
+    w_free = optimize(mu, cov, sec, 0.0, 0.5, 0.5, 1.0)
+    w_cap = optimize(mu, cov, sec, 0.0, 0.5, 0.5, 1.0, betas=betas, max_beta=0.7)
+    assert (w_cap * betas).sum() <= 0.7 + 1e-3
+    assert (w_cap * betas).sum() < (w_free * betas).sum()
+
+
+def test_schedule_first_months_and_bonus():
+    from kabu_sys.simulate import schedule
+    s = schedule(4, 100_000, 50_000, bonus=100_000, months=14)
+    assert s[:4] == [100_000, 100_000, 200_000, 100_000]  # 6月(m=2)はボーナス
+    assert s[4] == 50_000 and s[8] == 150_000 and s[12] == 50_000

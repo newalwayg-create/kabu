@@ -38,6 +38,13 @@ class Panel:
     sector: pd.Series
     fund_ok: pd.Series
     regime_weak: pd.Series  # True なら地合い悪化
+    first_date: dict        # 株価データの初日（上場日の代わり）
+    sec_score: pd.DataFrame  # 33業種の資金フロースコア(0〜1)
+    sec_rs20: pd.DataFrame   # 33業種の20日相対リターン（対 全銘柄平均）
+    sec_inflow: pd.DataFrame
+    sec_outflow: pd.DataFrame
+    buzz: pd.DataFrame       # 直近120営業日に「急に話題」の動きがあった
+    mkt_ret: pd.Series       # 全銘柄等ウェイトの日次リターン（ベータ計算用）
 
 
 def _earn_dates(dates: list, cal: pd.DatetimeIndex) -> list:
@@ -97,9 +104,11 @@ def _cut_events(ev: pd.Series, tol: float = 0.95) -> pd.DatetimeIndex:
 def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) -> Panel:
     bench = prices["1306.T"]
     cal = bench.index[bench.index >= pd.Timestamp("2011-01-01")]
-    codes = [c for c in prices if c[0].isdigit() and c in set(fund["コード"])] + [PARK]
+    codes = [c for c in prices if c[0].isdigit() and c in set(fund["コード"])]
+    if rules.use_park_etf:
+        codes.append(PARK)
     fields = ["Open", "High", "Low", "Close", "Dividends", "sma25", "sma75", "sma200", "rsi", "atr",
-              "obv_slope", "cmf", "mfi", "ret63", "ttm_div", "yield", "yield_avg5", "turnover"]
+              "obv_slope", "cmf", "mfi", "ret63", "ttm_div", "yield", "yield_avg5", "turnover", "turn_ratio"]
     cols = {k: {} for k in fields}
     ne, ex, ad = {}, {}, {}
     for c in codes:
@@ -118,9 +127,36 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
     weak = (n225 < n225.rolling(rules.regime_ma).mean()) | (vol20 > rules.regime_vol)
     fd = fund.set_index("コード")
     divd = {c: prices[c]["Dividends"][prices[c]["Dividends"] > 0].index for c in codes}
+    sector = fd["業種"].reindex(codes).fillna("?").where(lambda x: x.index != PARK, "ETF")
+    # ---- 33業種の資金フロー: 相対リターン(20日) と 売買代金シェアの変化(20日÷120日平均)
+    ret = f["Close_ff"].pct_change(fill_method=None).clip(-0.3, 0.3)
+    stocks = [c for c in codes if c != PARK]
+    mkt = ret[stocks].mean(axis=1)
+    sec_ret = ret[stocks].T.groupby(sector[stocks]).mean().T
+    rs20 = (1 + sec_ret).rolling(20).apply(np.prod, raw=True) - (1 + mkt).rolling(20).apply(np.prod, raw=True).values[:, None]
+    to = f["turnover"][stocks].T.groupby(sector[stocks]).sum().T
+    share = to.div(to.sum(axis=1), axis=0)
+    tchg = share / share.rolling(120).mean()
+    score = (rs20.rank(axis=1, pct=True) + tchg.rank(axis=1, pct=True)) / 2
+    inflow = (score >= 0.67) & (rs20 > 0)
+    outflow = (score <= 0.33) & (rs20 < 0)
+    # ---- 「急に話題」: 売買代金が平常の3倍＋3か月で+30% → 以後120営業日は除外
+    bz = (f["turn_ratio"] >= rules.buzz_turnover_ratio) & (f["ret63"] >= rules.buzz_ret63)
+    buzz = bz.astype(float).rolling(120, min_periods=1).max() > 0
+    # データ初日が取得開始日付近なら「昔から上場」とみなす（上場日の代わり）
+    t0 = min(v.index[0] for v in prices.values()) + pd.Timedelta(days=45)
+    first = {c: (prices[c].index[0] if prices[c].index[0] > t0 else pd.Timestamp("1990-01-01")) for c in codes}
     return Panel(cal, f, codes, pd.DataFrame(ne, index=cal), pd.DataFrame(ex, index=cal), ad, divd,
-                 fd["業種"].reindex(codes).fillna("?").where(lambda x: x.index != PARK, "ETF"), fd["ファンダ合格"].reindex(codes).fillna(False),
-                 weak.fillna(False))
+                 sector, fd["ファンダ合格"].reindex(codes).fillna(False), weak.fillna(False),
+                 first, score, rs20, inflow, outflow, buzz, mkt)
+
+
+def by_stock(p: Panel, sec_df: pd.DataFrame) -> pd.DataFrame:
+    """業種ごとの表を銘柄ごとに展開する."""
+    cols = [c for c in p.codes]
+    out = sec_df.reindex(columns=p.sector[cols].values)
+    out.columns = cols
+    return out
 
 
 def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
@@ -134,7 +170,12 @@ def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
            & (f["cmf"] > 0) & (f["obv_slope"] > 0)            # 資金流入の確認
            & (c > f["Open"])                                  # 反発の確認（陽線）
            & (f["ret63"] <= rules.theme_3m_return)            # テーマ化した急騰株は除外
-           & (f["turnover"] >= rules.extra.get("min_turnover", 5e7)))
+           & (f["turnover"] >= rules.extra.get("min_turnover", 5e7))
+           & ~p.buzz)                                         # 急に話題になった銘柄は除外
+    if rules.sector_flow_swing == "inflow":
+        sig &= by_stock(p, p.sec_inflow).fillna(False).values
+    elif rules.sector_flow_swing == "not_outflow":
+        sig &= ~by_stock(p, p.sec_outflow).fillna(False).values
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
     return sig & ok.reindex(sig.columns).values
 
@@ -155,11 +196,13 @@ class Holding:
 @dataclass
 class Swing:
     code: str
-    shares: int
+    shares: float
     entry: float
     stop: float
     target: float
     entry_i: int
+    atr: float = 0.0
+    high: float = 0.0
 
 
 @dataclass
@@ -193,6 +236,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
     pending_exits: set = set()
     pending_exits_reason: dict = {}
     withdraw_flag = None
+    months_paid = 0
     month_flag = None
     month_start_eq = rules.initial_cash
     peak = rules.initial_cash
@@ -212,19 +256,29 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         return v
 
     def no_cut(code, i) -> bool:
-        """5年以上配当していて、直近5年に減配なし、直近400日以内に配当あり."""
+        """5年以上配当・直近5年減配なし・直近400日に配当あり.
+
+        上場5年未満（データ初日が5年以内）の銘柄は「上場来ずっと減配なし・配当2年以上」で可.
+        """
         d = cal[i]
         dd = p.div_dates[code]
         past = dd[dd <= d]
-        if len(past) == 0 or past[0] > d - pd.Timedelta(days=365 * rules.no_cut_years) \
-                or past[-1] < d - pd.Timedelta(days=400):
+        if len(past) == 0 or past[-1] < d - pd.Timedelta(days=400):
+            return False
+        listed = (d - p.first_date[code]).days / 365
+        need = rules.no_cut_years if listed >= rules.no_cut_years + 0.5 else listed - 1
+        if need < rules.min_div_years_new - 1e-9 or past[0] > d - pd.Timedelta(days=365 * need):
             return False
         cuts = p.cut_dates[code]
-        return not ((cuts <= d) & (cuts > d - pd.Timedelta(days=365 * rules.no_cut_years))).any()
+        return not ((cuts <= d) & (cuts > d - pd.Timedelta(days=365 * max(need, 1)))).any()
 
     def core_eligible(i) -> list:
         y, ya, r63 = f["yield"].iloc[i], f["yield_avg5"].iloc[i], f["ret63"].iloc[i]
         ok = p.fund_ok & (y >= rules.yield_min) & (y >= ya * rules.buy_yield_ratio) & (r63 <= rules.theme_3m_return)
+        ok &= ~p.buzz.iloc[i].reindex(ok.index).fillna(False)
+        if rules.sector_flow_core:  # 資金流出が続いている業種は、流出が止まるまで待つ
+            out_sec = p.sec_outflow.iloc[i]
+            ok &= ~p.sector.reindex(ok.index).map(out_sec).fillna(False).astype(bool)
         out = [c for c in ok[ok].index if c not in THEME_BLACKLIST and no_cut(c, i)]
         return sorted(out, key=lambda c: -(y[c] / ya[c]))  # 自分の過去平均よりどれだけ割安か
 
@@ -307,8 +361,11 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             cov = ledoit_wolf(win)
             mu = expected_returns(win, f["yield"].iloc[i][names])
             scale = tot_eq / core_val  # 上限は総資産に対する比率なのでコア内の比率に換算
+            mk = p.mkt_ret.iloc[max(0, i - rules.cov_lookback):i]
+            betas = win.apply(lambda col: np.cov(col, mk)[0, 1] / mk.var())
             w = optimize(mu, cov, p.sector[names], rules.rf, min(1.0, rules.max_weight * scale),
-                         min(1.0, rules.max_sector * scale), rules.min_div_ratio)
+                         min(1.0, rules.max_sector * scale), rules.min_div_ratio,
+                         betas=betas, max_beta=rules.max_beta)
             # 上限超過分の削減（値上がりで膨らんだ銘柄・業種）
             for c in held:
                 v = s.core[c].shares * px(c, i)
@@ -331,8 +388,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 amt = min(d, budget * d / tot)
                 if amt >= 3000:
                     buy_core(c, amt, opx(c), ni)
-        # 余った資金は高配当ETFで待機
-        if s.core_cash >= 10000 and opx(PARK) > 0:
+        # 余った資金は高配当ETFで待機（設定でオンの時だけ。既定は現金で待つ）
+        if rules.use_park_etf and s.core_cash >= 10000 and opx(PARK) > 0:
             buy_core(PARK, s.core_cash, opx(PARK), ni)
         # 毎回の評価: 総ポートフォリオ（コア+スイング）
         allw = {c: h.shares * px(c, i) for c, h in s.core.items()}
@@ -343,6 +400,10 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         if len(allw):
             win2 = rets.iloc[max(0, i - rules.cov_lookback):i][allw.index].fillna(0)
             m = metrics(allw, expected_returns(win2, f["yield"].iloc[i][allw.index]), ledoit_wolf(win2), rules.rf)
+            mk2 = p.mkt_ret.iloc[max(0, i - rules.cov_lookback):i]
+            pr = (win2 * (allw / allw.sum())).sum(axis=1)
+            m["ベータ"] = float(np.cov(pr, mk2)[0, 1] / mk2.var())
+            m["現金比率%"] = (s.core_cash + s.swing_cash) / equity(i) * 100
             sec = p.sector.reindex(allw.index)
             m.update({"日付": cal[i], "銘柄数": len(allw), "コア候補数": len(cands),
                       "最大業種比率%": float(allw.groupby(sec).sum().max() / equity(i) * 100),
@@ -355,7 +416,9 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         if i > i0 and cal[i - 1].year != d.year:
             t = max(0.0, s.tax_gain_year) * rules.tax
             s.taxes += t
-            s.swing_cash -= t
+            from_sw = min(t, max(0.0, s.swing_cash))  # スイングの現金から、足りなければコアの現金から払う
+            s.swing_cash -= from_sw
+            s.core_cash -= t - from_sw
             s.tax_gain_year = 0.0
             s.nisa_used_year = 0.0
             s.nisa_book -= s.nisa_freed
@@ -371,18 +434,20 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 continue
             eq_now = equity(i - 1)
             o_f = float(o) * (1 + rules.slippage)
-            sh = math.floor(rules.risk_per_trade * eq_now / stop_d / rules.lot) * rules.lot
-            sh = min(sh, math.floor(rules.max_weight * eq_now / o_f / rules.lot) * rules.lot)
-            sh = min(sh, math.floor(s.swing_cash / o_f / rules.lot) * rules.lot)
-            if sh < rules.lot:
+            lot = 1 if rules.s_kabu else rules.lot
+            sh = math.floor(rules.risk_per_trade * eq_now / stop_d / lot) * lot
+            sh = min(sh, math.floor(rules.max_weight * eq_now / o_f / lot) * lot)
+            sh = min(sh, math.floor(s.swing_cash / o_f / lot) * lot)
+            if sh < lot:
                 continue
             s.swing_cash -= sh * o_f
-            s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i)
+            s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i,
+                                   atr=stop_d / rules.stop_atr, high=o_f)
             log_trades.append({"日付": d, "区分": "スイング買", "コード": code, "株数": sh,
                                "金額": round(sh * o_f), "価格": round(o_f, 1)})
         pending_swing_entries = []
-        # ---- 場中: 逆指値（損切り）と指値（利確）
-        for code, w in list(s.swings.items()):
+        # ---- 場中: 逆指値（損切り）と指値（利確）。S株は逆指値が使えないので引け後に判定
+        for code, w in list(s.swings.items()) if not rules.s_kabu else []:
             o, h, l_ = O[code].iat[i], H[code].iat[i], L[code].iat[i]
             if o != o:
                 continue
@@ -413,7 +478,9 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         ym = (d.year, d.month)
         if d.day >= 25 and month_flag != ym:
             month_flag = ym
-            amt = rules.monthly_contribution + (rules.bonus_contribution if d.month in (6, 12) else 0)
+            base_amt = rules.contrib_first_amount if months_paid < rules.contrib_first_months else rules.monthly_contribution
+            months_paid += 1
+            amt = base_amt + (rules.bonus_contribution if d.month in (6, 12) else 0)
             s.core_cash += amt * rules.core_share
             s.swing_cash += amt * (1 - rules.core_share)
             s.contributed += amt
@@ -439,12 +506,22 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             if c_ != c_:
                 continue
             why = None
-            if ne <= rules.earnings_exit_gap:
+            if rules.trail:
+                w.high = max(w.high, float(c_))
+                if w.high >= w.entry + w.atr:
+                    w.stop = max(w.stop, w.entry, w.high - rules.trail_atr * w.atr)
+            if rules.s_kabu and c_ <= w.stop:
+                why = "損切り" if c_ < w.entry else "利益確保"
+            elif rules.s_kabu and not rules.trail and c_ >= w.target:
+                why = "利確"
+            elif ne <= rules.earnings_exit_gap:
                 why = "決算前"
             elif i - w.entry_i >= rules.time_stop_days:
                 why = "期限"
             elif not rules.extra.get("no_flow_exit") and f["obv_slope"][code].iat[i] < 0 and f["cmf"][code].iat[i] < -0.05 and c_ > w.entry:
                 why = "資金流出"
+            elif rules.sector_flow_exit and p.sec_outflow[p.sector[code]].iat[i]:
+                why = "業種資金流出"
             if why and i + 1 < len(cal):
                 o_next = O[code].iat[i + 1]
                 if o_next == o_next:
@@ -470,7 +547,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             cands = [c for c in today[today].index if c not in s.swings
                      and p.next_earn[c].iat[i] >= rules.earnings_entry_gap
                      and p.days_to_exdiv[c].iat[i] > rules.exdiv_block_days]
-            cands.sort(key=lambda c: -f["cmf"][c].iat[i])
+            cands.sort(key=lambda c: -(p.sec_score[p.sector[c]].iat[i] + f["cmf"][c].iat[i]))
             held = list(s.swings) + list(s.core)
             win = rets.iloc[max(0, i - 120):i].fillna(0)
             cands = corr_filter(cands, held, win, rules.max_pair_corr)

@@ -78,7 +78,8 @@ def expected_returns(rets: pd.DataFrame, yields: pd.Series) -> pd.Series:
 
 
 def optimize(mu: pd.Series, cov: pd.DataFrame, sectors: pd.Series, rf: float,
-             max_w: float, max_sector: float, min_dr: float) -> pd.Series:
+             max_w: float, max_sector: float, min_dr: float,
+             betas: pd.Series | None = None, max_beta: float | None = None) -> pd.Series:
     names = list(mu.index)
     n = len(names)
     if n == 1:
@@ -104,6 +105,10 @@ def optimize(mu: pd.Series, cov: pd.DataFrame, sectors: pd.Series, rf: float,
     dr_eq = (eq @ sd) / np.sqrt(eq @ C @ eq)
     dr_min = min(min_dr, dr_eq * 0.98)
     cons.append({"type": "ineq", "fun": lambda w: (w @ sd) / np.sqrt(w @ C @ w) - dr_min})
+    if max_beta is not None and betas is not None:
+        b = betas.reindex(names).fillna(1.0).values
+        mb = max(max_beta, b.min() + 1e-6)  # どう組んでも届かない時は最小ベータまで緩める
+        cons.append({"type": "ineq", "fun": lambda w: mb - w @ b})
     w0 = np.full(n, 1 / n)
     res = minimize(neg_sharpe, w0, method="SLSQP", bounds=[(0, ub)] * n, constraints=cons,
                    options={"maxiter": 300, "ftol": 1e-9})

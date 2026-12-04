@@ -2,23 +2,30 @@
 from __future__ import annotations
 
 import pickle
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import pandas as pd
 
-from .config import BENCHMARKS, DATA, EXTRA_UNIVERSE
+from .config import BENCHMARKS, DATA
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+MIN_MCAP_OKU = 300  # 時価総額300億円以上（全保連・椿本チエインのような中型株を含む）
+MARKETS = ("東証PRM", "東証STD")
 
 
 def universe() -> dict[str, str]:
-    from dividend_screen import UNIVERSE  # noqa: E402
-    u = dict(UNIVERSE)
-    u.update(EXTRA_UNIVERSE)
-    return u
+    """東証プライム・スタンダードの時価総額300億円以上（33業種つき一覧から）."""
+    from .listing import fetch_listing
+    li = fetch_listing()
+    li = li[li["市場"].isin(MARKETS) & (li["時価総額億"] >= MIN_MCAP_OKU) & li["コード"].str.match(r"^\d{4}$")]
+    return dict(zip(li["コード"], li["銘柄"]))
+
+
+def sectors33() -> dict[str, str]:
+    from .listing import fetch_listing
+    li = fetch_listing()
+    return dict(zip(li["コード"], li["業種33"]))
 
 
 def _cache(name: str):
@@ -35,13 +42,23 @@ def save_cached(name: str, obj) -> None:
     _cache(name).write_bytes(pickle.dumps(obj))
 
 
-def download_prices(codes: list[str], start: str = "2010-01-01") -> dict[str, pd.DataFrame]:
+def download_prices(codes: list[str], start: str = "2013-01-01") -> dict[str, pd.DataFrame]:
     """OHLCV（分割調整済み・配当未調整）+ Dividends。銘柄コード → DataFrame."""
     import yfinance as yf
 
     tickers = [f"{c}.T" for c in codes] + list(BENCHMARKS)
-    raw = yf.download(tickers, start=start, auto_adjust=False, actions=True,
-                      group_by="ticker", progress=False, threads=True)
+    parts = []
+    for k in range(0, len(tickers), 100):
+        chunk = tickers[k:k + 100]
+        for _ in range(3):
+            try:
+                parts.append(yf.download(chunk, start=start, auto_adjust=False, actions=True,
+                                         group_by="ticker", progress=False, threads=True))
+                break
+            except Exception:
+                time.sleep(10)
+        time.sleep(2)
+    raw = pd.concat(parts, axis=1)
     out = {}
     for tk in tickers:
         if tk not in raw.columns.get_level_values(0):
@@ -102,15 +119,17 @@ def clean(d: pd.DataFrame) -> pd.DataFrame:
     return d
 
 
-def get_all(refresh: bool = False):
+def get_all(refresh: bool = False, earnings_for: list | None = None):
     u = universe()
-    prices = None if refresh else load_cached("prices")
+    prices = None if refresh else load_cached("prices_v2")
     if prices is None:
         prices = download_prices(list(u))
-        save_cached("prices", prices)
-    ed = None if refresh else load_cached("earnings")
-    if ed is None:
-        ed = download_earnings_dates([c for c in u if c in prices])
-        save_cached("earnings", ed)
+        save_cached("prices_v2", prices)
+    ed = load_cached("earnings") or {}
+    if earnings_for:
+        miss = [c for c in earnings_for if c not in ed and c in prices]
+        if miss:  # 決算日はファンダ合格銘柄だけ取りに行く（リクエスト数を抑える）
+            ed.update(download_earnings_dates(miss))
+            save_cached("earnings", ed)
     prices = {k: clean(v) for k, v in prices.items()}
     return u, prices, ed
