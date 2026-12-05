@@ -118,7 +118,7 @@ def run_all():
         "④③＋トレーリングストップ": dict(sector_flow_swing="inflow", trail=True),
         "⑤④＋業種が流出に転じたら売る": dict(sector_flow_swing="inflow", trail=True, sector_flow_exit=True),
         "⑥S株＋業種流出中を避けるだけ": dict(sector_flow_swing="not_outflow"),
-        "⑦正式: 高配当の押し目買い＋権利取り前": dict(SWING_OFFICIAL),
+        "⑦正式: 押し目買い＋権利取り前＋ローテーション": dict(SWING_OFFICIAL),
     }
     sw_res, sw_rows = {}, []
     for k, v in sw_variants.items():
@@ -169,7 +169,7 @@ def run_all():
     main["rebal"].to_csv(OUT / "rebalance_metrics.csv", index=False, encoding="utf-8-sig")
 
     # ---- 計画（毎月5万円 = 個別4万＋つみたて1万）。スイングは正式ルール⑦で実施
-    plan_swing = "⑦正式: 高配当の押し目買い＋権利取り前"
+    plan_swing = "⑦正式: 押し目買い＋権利取り前＋ローテーション"
     core_cfg = {k: v for k, v in alloc[main_key].items() if k not in ("core_share", "max_swing_positions")}
     plan_md, plan = plan_section(P, base, core_cfg, sw_variants[plan_swing], plan_swing)
 
@@ -618,6 +618,7 @@ RULES_MD = """| 区分 | ルール |
 | スイング買い（共通） | ファンダ合格・テーマ外／利回り3〜5%・5年無減配／売買代金1千万円以上／急に話題でない／次の決算まで15営業日以上／権利落ち前5営業日は買わない |
 | ①高配当の押し目買い（優先） | 200日線が半年前より上／60日高値から8%以上下げた／200日線の−8%以内／直近5日にRSI40以下／前日より高く引けたら翌寄付きで買う |
 | ②権利取り前の先回り | 権利落ちの30〜50営業日前／75日線より上／前日より高く引けたら翌寄付きで買い、権利落ちの2営業日前に売る |
+| ③セクターローテーション | 33業種のうち最近10日以内に資金流入へ転じた業種／その中で20日騰落が業種平均以上／25日線>75日線で25日線より上 → 翌寄付きで買い、業種が資金流出に転じたら売る |
 | スイング売り | 終値で判定→翌寄付きで売る（S株は逆指値不可）: −2.5ATR（最大−8%）で損切り／+4ATR（10〜15%）で利確／40営業日で手仕舞い／決算5営業日前に手仕舞い |
 | サイズ | 1回の損失は総資産の1%まで。同時保有4銘柄まで。地合い悪化（日経平均が200日線割れ or 20日ボラ>30%）で半分 |
 | 損失制限 | 月初比−2%でその月の新規スイング停止。高値から−10%で20営業日停止 |
@@ -653,17 +654,19 @@ def project_live(P, prices: dict, earnings: dict) -> None:
             P.next_earn.loc[last, c] = nxt(earnings.get(c, []))
 
 
-PATTERN_NAMES = {"dip": "高配当の押し目買い", "kenri": "権利取り前の先回り（権利落ちの30〜50営業日前に買い、2日前に売る）"}
+PATTERN_NAMES = {"dip": "①高配当の押し目買い", "kenri": "②権利取り前の先回り（権利落ちの30〜50営業日前に買い、2日前に売る）",
+                 "rotation": "③セクターローテーション（資金流入に転じた業種の強い高配当株。業種が流出に転じたら売る）"}
 
 
 def pattern_now(P, names: dict, style: str) -> str:
     """スイングの型ごとに、直近の終値で条件をそろえた銘柄（買いシグナル／下げ止まり待ち）."""
     import dataclasses as dc
     from .config import DIP_PRESET
-    r = B.pattern_rules(dc.replace(Rules(), **{**DIP_PRESET, "swing_style": "dip+kenri"}), style)
+    from .config import SWING_OFFICIAL
+    r = B.pattern_rules(dc.replace(Rules(), **SWING_OFFICIAL), style)
     conds = B.swing_conditions(P, r)
     df = pd.DataFrame({k: v.fillna(False).iloc[-1] for k, v in conds.items()})
-    trig = "前日より高く引けた"
+    trig = "前日より高く引けた" if "前日より高く引けた" in df.columns else None
     must = [k for k in df.columns if k != trig]
     near = df[df[must].all(axis=1)]
     f = P.f
@@ -679,7 +682,7 @@ def pattern_now(P, names: dict, style: str) -> str:
         if nx <= r.exdiv_block_days:
             warn.append("権利落ち直前なので見送り")
         rows.append({"コード": c, "銘柄": names.get(c, ""),
-                     "判定": ("見送り" if warn else "買いシグナル") if near.at[c, trig] else "下げ止まり待ち",
+                     "判定": ("見送り" if warn else "買いシグナル") if (trig is None or near.at[c, trig]) else "下げ止まり待ち",
                      "終値": cl, "利回り%": round(f["yield"][c].ffill().iat[-1], 2), "RSI": round(f["rsi"][c].ffill().iat[-1], 1),
                      "損切り目安": round(cl - stop), "目標目安": round(cl * (1 + tgt)),
                      "決算まで(見込み)": ne if ne < 999 else "不明", "権利落ちまで(見込み)": nx if nx < 999 else "不明",
@@ -687,7 +690,7 @@ def pattern_now(P, names: dict, style: str) -> str:
     t = pd.DataFrame(rows)
     if len(t):
         t = t.assign(_o=t["判定"].map({"買いシグナル": 0, "見送り": 1, "下げ止まり待ち": 2})).sort_values(["_o", "RSI"]).drop(columns="_o")
-    head = (f"## {PATTERN_NAMES[style]} — {P.cal[-1].date()} 引け時点\n\n条件: " + " / ".join(must + [trig]) + "\n\n"
+    head = (f"## {PATTERN_NAMES[style]} — {P.cal[-1].date()} 引け時点\n\n条件: " + " / ".join(must + ([trig] if trig else [])) + "\n\n"
             "買いシグナルは翌営業日の寄付きで買う。損切りは終値ベース、40営業日で期限、決算5営業日前に手仕舞い。"
             "決算日・権利落ち日は去年の日付からの見込みなので、会社の発表で確かめる。\n\n")
     return head + (t.to_markdown(index=False) if len(t) else "（該当なし）")
@@ -700,7 +703,7 @@ def main_screen():
     project_live(P, prices, earn)
     OUT.mkdir(parents=True, exist_ok=True)
     names = dict(zip(listing["コード"], listing["銘柄"]))
-    txt = (sector_flow_now(P) + "\n\n" + pattern_now(P, names, "dip") + "\n\n" + pattern_now(P, names, "kenri")
+    txt = (sector_flow_now(P) + "\n\n" + "\n\n".join(pattern_now(P, names, st) for st in ("dip", "kenri", "rotation"))
            + "\n\n" + screen_now(P, fund, names, base))
     (OUT / "screen_now.md").write_text(txt, encoding="utf-8")
     print(txt)

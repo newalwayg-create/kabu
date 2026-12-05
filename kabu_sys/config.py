@@ -28,8 +28,8 @@ EXTRA_UNIVERSE = {
 DIP_PRESET = dict(swing_style="dip", sector_flow_swing="off", div_growth_years=5, yield_max=5.0,
                   stop_atr=2.5, stop_max_pct=0.08, target_atr=4.0, target_min_pct=0.10, target_max_pct=0.15,
                   time_stop_days=40, extra={"no_flow_exit": 1})
-# 正式なスイング: ①高配当の押し目買い ＋ ②権利取り前の先回り（①を優先）
-SWING_OFFICIAL = {**DIP_PRESET, "swing_style": "dip+kenri"}
+# 正式なスイング: ①高配当の押し目買い ＋ ②権利取り前の先回り ＋ ③セクターローテーション（①→②→③の順に優先）
+SWING_OFFICIAL = {**DIP_PRESET, "swing_style": "dip+kenri+rotation"}
 
 THEME_BLACKLIST = set(
     "8035 6857 6920 7735 6146 6723 4062 6526 "   # 半導体
