@@ -125,6 +125,7 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
         ad[c] = _cut_events(rd[rd > 0])
     f = {k: pd.DataFrame(v, index=cal) for k, v in cols.items()}
     f["Close_ff"] = f["Close"].ffill()
+    f["sma5"] = f["Close"].rolling(5).mean()
     n225 = prices["^N225"]["Close"].reindex(cal).ffill()
     vol20 = np.log(n225).diff().rolling(20).std() * np.sqrt(250)
     weak = (n225 < n225.rolling(rules.regime_ma).mean()) | (vol20 > rules.regime_vol)
@@ -206,7 +207,7 @@ def swing_conditions(p: Panel, rules: Rules) -> dict:
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
     if rules.swing_style == "dip":
         return _dip_conditions(p, rules, ok)
-    if rules.swing_style in ("value", "kenri", "restart"):
+    if rules.swing_style in ("value", "kenri", "restart", "breakout", "rsi2", "rotation", "pead"):
         return _pattern_conditions(p, rules, ok)
     conds = {
         "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
@@ -328,6 +329,38 @@ def _pattern_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
         _, h = _macd(c)
         conds["MACDヒストグラムがプラスに転じた"] = (h > 0) & (h.shift() <= 0)
         conds["25日線を回復"] = c > s25
+    elif st == "breakout":
+        h, lo, v = f["High"], f["Low"], f["Volume"]
+        conds["200日線より上・200日線が上向き"] = (c > s200) & (s200 > s200.shift(20))
+        conds["1年来の高値を終値で更新"] = c > h.rolling(250).max().shift(1)
+        rng = h.rolling(60).max().shift(1) / lo.rolling(60).min().shift(1) - 1
+        conds[f"直前3か月の値幅{ex.get('base_range', 0.20):.0%}以内（もみ合い）"] = rng <= ex.get("base_range", 0.20)
+        conds["出来高が20日平均の1.5倍以上"] = v >= v.rolling(20).mean().shift(1) * 1.5
+        conds["3か月+50%以下"] = f["ret63"] <= rules.theme_3m_return
+    elif st == "rsi2":
+        from .indicators import rsi as _rsi
+        conds["200日線より上"] = c > s200
+        conds[f"RSI(2)が{ex.get('rsi2_max', 10)}以下"] = _rsi(c, 2) <= ex.get("rsi2_max", 10)
+        conds["5日線より下"] = c < f["sma5"]
+    elif st == "rotation":
+        inflow = by_stock(p, p.sec_inflow).fillna(False)
+        was = inflow.shift(10).fillna(False)
+        conds["業種が最近10日以内に資金流入へ転じた"] = inflow & ~was
+        sec_ret = by_stock(p, p.sec_rs20)
+        r20 = c / c.shift(20) - 1
+        conds["業種の中で強い（20日騰落が業種平均以上）"] = (r20 - p.mkt_ret.rolling(20).sum().values[:, None]) >= sec_ret
+        conds["25日線>75日線・25日線より上"] = (c > s25) & (s25 > f["sma75"])
+    elif st == "pead":
+        ne = p.next_earn
+        z = (ne == 0)
+        pos = pd.DataFrame(np.where(z.values, np.arange(len(ne))[:, None], np.nan), ne.index, ne.columns).ffill()
+        since = np.arange(len(ne))[:, None] - pos
+        v = f["Volume"]
+        conds["決算発表から1〜3営業日"] = (since >= 1) & (since <= 3)
+        conds[f"決算後2日で+{ex.get('pead_jump', 0.05):.0%}以上"] = c / c.shift(2) - 1 >= ex.get("pead_jump", 0.05)
+        conds["出来高が20日平均の2倍以上（直近3日）"] = (v / v.rolling(20).mean().shift(3)).rolling(3).max() >= 2
+        conds["75日線より上"] = c > f["sma75"]
+        conds["3か月+50%以下"] = f["ret63"] <= rules.theme_3m_return
     trig = ex.get("trigger", "up" if st in ("value", "kenri") else None)
     if trig:
         conds.update(_trigger(f, trig))
@@ -335,9 +368,20 @@ def _pattern_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
 
 
 # 組み合わせ（swing_style="dip+kenri"）の時、各パターンに上書きする設定
+# 型ごとの設定（Rules の項目はそのまま、それ以外は extra に入る）。売りの判定もこの設定で行う
 PATTERN_OVERRIDES = {
     "kenri": {"kenri_from": 30, "kenri_to": 50, "exit_before_exdiv": 2},
+    # 高値ブレイク: 伸びる間は持つ（+1ATRで建値に、以後は高値−3ATR）。最長60日
+    "breakout": {"trail": True, "trail_atr": 3.0, "stop_atr": 2.0, "stop_max_pct": 0.08,
+                 "target_min_pct": 0.5, "target_max_pct": 0.5, "time_stop_days": 60},
+    # RSI(2): 5日線を回復したら売る。最長10日
+    "rsi2": {"exit_above_sma5": 1, "time_stop_days": 10, "target_min_pct": 0.10, "target_max_pct": 0.10},
+    # セクターローテーション: その業種が資金流出に転じたら売る
+    "rotation": {"sector_flow_exit": True},
+    # 決算後の上昇: 伸びる間は持つ。次の決算の前に手仕舞い（共通ルール）
+    "pead": {"trail": True, "trail_atr": 3.0, "target_min_pct": 0.5, "target_max_pct": 0.5, "time_stop_days": 50},
 }
+_RULE_FIELDS = set(Rules.__dataclass_fields__)
 
 
 def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
@@ -349,8 +393,12 @@ def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
 
 
 def pattern_rules(rules: Rules, style: str) -> Rules:
-    ex = {**rules.extra, **PATTERN_OVERRIDES.get(style, {})} if "+" in rules.swing_style else rules.extra
-    return dataclasses.replace(rules, swing_style=style, extra=ex)
+    ov = PATTERN_OVERRIDES.get(style, {})
+    if "+" not in rules.swing_style and rules.extra.get("no_pattern_overrides"):
+        ov = {}
+    kw = {k: v for k, v in ov.items() if k in _RULE_FIELDS}
+    ex = {**rules.extra, **{k: v for k, v in ov.items() if k not in _RULE_FIELDS}}
+    return dataclasses.replace(rules, **kw, swing_style=style, extra=ex)
 
 
 def swing_signal_styles(p: Panel, rules: Rules) -> pd.DataFrame:
@@ -409,6 +457,13 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
     cal = p.cal
     sty = swing_signal_styles(p, rules)
     sig = sty != ""
+    _prc = {}
+
+    def _pr(style):
+        style = style or rules.swing_style
+        if style not in _prc:
+            _prc[style] = pattern_rules(rules, style) if style in PATTERN_OVERRIDES or "+" in rules.swing_style else rules
+        return _prc[style]
     O, H, L, C, CF = f["Open"], f["High"], f["Low"], f["Close"], f["Close_ff"]
     rets = CF.pct_change(fill_method=None)
     i0 = int(cal.searchsorted(pd.Timestamp(rules.start)))
@@ -636,7 +691,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 continue
             s.swing_cash -= sh * o_f
             s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i,
-                                   atr=stop_d / rules.stop_atr, high=o_f, style=style)
+                                   atr=stop_d / _pr(style).stop_atr, high=o_f, style=style)
             log_trades.append({"日付": d, "区分": "スイング買", "型": style, "コード": code, "株数": sh,
                                "金額": round(sh * o_f), "価格": round(o_f, 1),
                                "損切り": round(o_f - stop_d, 1), "目標": round(o_f * (1 + tgt_pct), 1)})
@@ -704,28 +759,31 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             halt_until = i + rules.dd_halt_days
         # ---- 引け後: スイングの手仕舞い判定（決算前・期限・資金流出）
         for code, w in list(s.swings.items()):
+            pr = _pr(w.style)
             ne = p.next_earn[code].iat[i]
             c_ = C[code].iat[i]
             if c_ != c_:
                 continue
             why = None
-            if rules.trail:
+            if pr.trail:
                 w.high = max(w.high, float(c_))
                 if w.high >= w.entry + w.atr:
-                    w.stop = max(w.stop, w.entry, w.high - rules.trail_atr * w.atr)
-            if rules.s_kabu and c_ <= w.stop:
+                    w.stop = max(w.stop, w.entry, w.high - pr.trail_atr * w.atr)
+            if pr.s_kabu and c_ <= w.stop:
                 why = "損切り" if c_ < w.entry else "利益確保"
-            elif rules.s_kabu and not rules.trail and c_ >= w.target:
+            elif pr.s_kabu and not pr.trail and c_ >= w.target:
                 why = "利確"
-            elif ne <= rules.earnings_exit_gap:
+            elif ne <= pr.earnings_exit_gap:
                 why = "決算前"
-            elif (ebx := pattern_rules(rules, w.style or rules.swing_style).extra.get("exit_before_exdiv")) and p.days_to_exdiv[code].iat[i] <= ebx:
+            elif (ebx := pr.extra.get("exit_before_exdiv")) and p.days_to_exdiv[code].iat[i] <= ebx:
                 why = "権利落ち前"
-            elif i - w.entry_i >= rules.time_stop_days:
+            elif pr.extra.get("exit_above_sma5") and c_ > f["sma5"][code].iat[i] and i > w.entry_i:
+                why = "5日線回復"
+            elif i - w.entry_i >= pr.time_stop_days:
                 why = "期限"
-            elif not rules.extra.get("no_flow_exit") and f["obv_slope"][code].iat[i] < 0 and f["cmf"][code].iat[i] < -0.05 and c_ > w.entry:
+            elif not pr.extra.get("no_flow_exit") and f["obv_slope"][code].iat[i] < 0 and f["cmf"][code].iat[i] < -0.05 and c_ > w.entry:
                 why = "資金流出"
-            elif rules.sector_flow_exit and p.sec_outflow[p.sector[code]].iat[i]:
+            elif pr.sector_flow_exit and p.sec_outflow[p.sector[code]].iat[i]:
                 why = "業種資金流出"
             if why and i + 1 < len(cal):
                 o_next = O[code].iat[i + 1]
@@ -785,8 +843,9 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                     skip("業種上限（1業種25%）")
                     continue
                 cl, a = float(C[c].iat[i]), float(f["atr"][c].iat[i])
-                stop_d = min(rules.stop_atr * a, rules.stop_max_pct * cl)
-                tgt = float(np.clip(rules.target_atr * a / cl, rules.target_min_pct, rules.target_max_pct))
+                pr = _pr(sty[c].iat[i])
+                stop_d = min(pr.stop_atr * a, pr.stop_max_pct * cl)
+                tgt = float(np.clip(pr.target_atr * a / cl, pr.target_min_pct, pr.target_max_pct))
                 pending_swing_entries.append((c, stop_d, tgt, sty[c].iat[i]))
         # ---- お小遣いモード: 過去12か月の税引後所得が月3万を超えていれば引き出す
         if withdraw and d.day >= 25 and withdraw_flag != ym and len(log_month) >= 13:
