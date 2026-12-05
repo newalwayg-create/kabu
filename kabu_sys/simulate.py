@@ -658,6 +658,9 @@ PATTERN_NAMES = {"dip": "①高配当の押し目買い", "kenri": "②権利取
                  "rotation": "③セクターローテーション（資金流入に転じた業種の強い高配当株。業種が流出に転じたら売る）"}
 
 
+_WATCH: dict = {}
+
+
 def pattern_now(P, names: dict, style: str) -> str:
     """スイングの型ごとに、直近の終値で条件をそろえた銘柄（買いシグナル／下げ止まり待ち）."""
     import dataclasses as dc
@@ -681,7 +684,7 @@ def pattern_now(P, names: dict, style: str) -> str:
             warn.append("決算が近いので見送り")
         if nx <= r.exdiv_block_days:
             warn.append("権利落ち直前なので見送り")
-        rows.append({"コード": c, "銘柄": names.get(c, ""),
+        rows.append({"コード": c, "銘柄": names.get(c, ""), "外部判定": _WATCH.get(c, ""),
                      "判定": ("見送り" if warn else "買いシグナル") if (trig is None or near.at[c, trig]) else "下げ止まり待ち",
                      "終値": cl, "利回り%": round(f["yield"][c].ffill().iat[-1], 2), "RSI": round(f["rsi"][c].ffill().iat[-1], 1),
                      "損切り目安": round(cl - stop), "目標目安": round(cl * (1 + tgt)),
@@ -696,14 +699,81 @@ def pattern_now(P, names: dict, style: str) -> str:
     return head + (t.to_markdown(index=False) if len(t) else "（該当なし）")
 
 
+def fund_fail_reasons(fund: pd.DataFrame, rules: Rules) -> pd.Series:
+    """このシステムのファンダで落ちた理由（合格なら空）."""
+    d = fund.set_index("コード")
+    out = {}
+    for c, r in d.iterrows():
+        why = []
+        if r.get("テーマ除外"):
+            why.append("テーマ・赤字・PER40倍超")
+        if not (r["ROE%"] >= rules.roe_min):
+            why.append(f"ROE{r['ROE%']:.1f}%")
+        if not r["営業増益"]:
+            why.append("営業利益が3年前未満")
+        if r["配当性向%"] == r["配当性向%"] and r["配当性向%"] > rules.payout_max:
+            why.append(f"配当性向{r['配当性向%']:.0f}%")
+        if not r.get("金融", False):
+            if not (r["自己資本比率%"] >= rules.equity_ratio_min):
+                why.append(f"自己資本比率{r['自己資本比率%']:.1f}%")
+            if not (r.get("営業利益率%", 99) >= rules.op_margin_min):
+                why.append(f"営業利益率{r.get('営業利益率%', float('nan')):.1f}%")
+            if not r["営業CF全期プラス"]:
+                why.append("営業CFにマイナスの期")
+            if not (r["Fスコア"] >= rules.piotroski_min):
+                why.append(f"Fスコア{r['Fスコア']:.0f}")
+        out[c] = "・".join(why)
+    return pd.Series(out)
+
+
+def watch_status(P, fund: pd.DataFrame, names: dict, rules: Rules) -> str:
+    """外部スクリーニングのPASS銘柄が、このシステムでどう見えるか（コアで買える水準か・スイングの条件の近さ）."""
+    import dataclasses as dc
+    from .config import SWING_OFFICIAL
+    from .watchlist import load_watch
+    watch = load_watch()
+    if not watch:
+        return ""
+    why = fund_fail_reasons(fund, rules)
+    f = P.f
+    streak = B.div_streak(P, False)
+    r = dc.replace(rules, **SWING_OFFICIAL)
+    dipc = B.swing_conditions(P, B.pattern_rules(r, "dip"))
+    rows = []
+    for c, lab in watch.items():
+        if lab != "PASS":
+            continue
+        row = {"コード": c, "銘柄": names.get(c, ""), "このシステム": "対象外(データなし)"}
+        if c in P.codes:
+            y, ya = f["yield"][c].ffill().iat[-1], f["yield_avg5"][c].ffill().iat[-1]
+            cl, s200 = f["Close"][c].ffill().iat[-1], f["sma200"][c].ffill().iat[-1]
+            met = sum(bool(v[c].fillna(False).iat[-1]) for v in dipc.values())
+            ok = bool(P.fund_ok.get(c, False))
+            row.update({"このシステム": "合格" if ok else "不合格", "落ちた理由": why.get(c, ""),
+                        "利回り%(普通配当・実績)": round(y, 2), "過去5年平均%": round(ya, 2) if ya == ya else None,
+                        "コアで買える水準": "○" if (ok and y >= ya and 3 <= y <= 5 and streak[c].iat[-1] >= 5) else "",
+                        "200日線乖離%": round((cl / s200 - 1) * 100, 1), "RSI": round(f["rsi"][c].ffill().iat[-1], 1),
+                        "押し目買いの条件": f"{met}/{len(dipc)}"})
+        rows.append(row)
+    t = pd.DataFrame(rows)
+    t = t.assign(_o=t["このシステム"].map({"合格": 0, "不合格": 1}).fillna(2)).sort_values(["_o", "コアで買える水準"], ascending=[True, False]).drop(columns="_o")
+    n_ok = (t["このシステム"] == "合格").sum()
+    head = (f"## 外部スクリーニングのPASS銘柄（{len(t)}銘柄）をこのシステムで見ると — {P.cal[-1].date()}\n\n"
+            f"このシステムのファンダでも合格: {n_ok}銘柄。両方で合格した銘柄をコア（長期保有）の第一候補にする。"
+            "「コアで買える水準」= 利回り3〜5%・5年減配なし・利回りが自分の過去5年平均以上（＝いつもより安い）。\n\n")
+    return head + t.to_markdown(index=False)
+
+
 def main_screen():
     base = Rules()
     u, prices, earn, fund, listing = load(base)
     P = B.build_panel(prices, earn, fund, base)
     project_live(P, prices, earn)
+    from .watchlist import load_watch
+    _WATCH.update(load_watch())
     OUT.mkdir(parents=True, exist_ok=True)
     names = dict(zip(listing["コード"], listing["銘柄"]))
     txt = (sector_flow_now(P) + "\n\n" + "\n\n".join(pattern_now(P, names, st) for st in ("dip", "kenri", "rotation"))
-           + "\n\n" + screen_now(P, fund, names, base))
+           + "\n\n" + watch_status(P, fund, names, base) + "\n\n" + screen_now(P, fund, names, base))
     (OUT / "screen_now.md").write_text(txt, encoding="utf-8")
     print(txt)

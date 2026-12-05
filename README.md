@@ -69,7 +69,7 @@ python -m kabu_sys review     # 1トレードごとの振り返り（R倍数・M
 python -m kabu_sys lab        # 改善の仮説を過去データの前半・後半で検証
 ```
 
-振り返りの進め方（毎回・毎週・毎月・3か月ごと）は `journal/README.md`。
+**運用の全体ルール（お金の流れ・銘柄の選び方・売買・守り・スケジュール）は `journal/運用ルールブック.md`。** 振り返りの進め方は `journal/README.md`。
 
 | ファイル | 内容 |
 |---|---|

@@ -19,8 +19,15 @@ b.add_argument("--reason", default="")
 b.add_argument("--rule-ok", default="yes", choices=["yes", "no"])
 b.add_argument("--note", default="")
 b.add_argument("--date")
+b.add_argument("--pattern", default="", choices=["", "dip", "kenri", "rotation", "pead"],
+               help="スイングの型（dip=押し目買い / kenri=権利取り前 / rotation=ローテーション / pead=決算後の上昇・観察枠）")
+b.add_argument("--paper", action="store_true", help="練習（お金を入れずに記録だけ）")
 r = sub.add_parser("review", help="売買の振り返り → output/kabu_sys/review_live.md")
 r.add_argument("--backtest", action="store_true", help="バックテストの売買を同じ方法で分析")
+r.add_argument("--mode", default="all", choices=["all", "live", "paper"], help="本番だけ／練習だけ／両方")
+w = sub.add_parser("watch", help="外部の配当株スクリーニング（Excel）を取り込む")
+w.add_argument("action", choices=["import"])
+w.add_argument("path")
 sub.add_parser("lab", help="改善の仮説を前半・後半で検証 → journal/lab_registry.csv")
 a = ap.parse_args()
 
@@ -53,7 +60,8 @@ elif a.cmd == "log":
     if a.side == "buy":
         if a.qty is None:
             raise SystemExit("買いは株数が必要: log buy CODE PRICE QTY")
-        row = log_buy(a.code, a.price, a.qty, a.strategy, a.stop, a.target, a.note, a.date)
+        row = log_buy(a.code, a.price, a.qty, a.strategy, a.stop, a.target, a.note, a.date,
+                      pattern=a.pattern, paper=a.paper)
     else:
         row = log_sell(a.code, a.price, a.reason, a.rule_ok, a.note, a.date)
     print({k: v for k, v in row.items() if v == v})
@@ -67,8 +75,15 @@ elif a.cmd == "review":
         print(report(bt, "バックテストの売買の振り返り（今のスイングのルール）", "review_backtest")[:3000])
     else:
         from .journal import price_history
-        live = enrich_trades(load_journal(), lambda c: price_history(c, pd.Timestamp.today()))
+        j = load_journal()
+        if a.mode != "all" and "練習" in j:
+            j = j[j["練習"].fillna("no").eq("yes" if a.mode == "paper" else "no")]
+        live = enrich_trades(j, lambda c: price_history(c, pd.Timestamp.today()))
         print(report(live, "実際の売買の振り返り", "review_live", baseline=bt)[:3000])
+elif a.cmd == "watch":
+    from .watchlist import import_xlsx
+    d = import_xlsx(a.path)
+    print(d["外部判定"].value_counts().to_string(), "\n→ journal/watchlist.csv")
 elif a.cmd == "lab":
     from .lab import run_lab
     print(run_lab(_panel()).round(2).to_string())

@@ -20,7 +20,7 @@ from .data import load_cached
 from .indicators import enrich
 
 JOURNAL = ROOT / "journal" / "trades.csv"
-COLUMNS = ["id", "戦略", "コード", "銘柄", "買日", "買値", "株数", "損切り", "目標", "売日", "売値", "売却理由",
+COLUMNS = ["id", "戦略", "型", "練習", "コード", "銘柄", "買日", "買値", "株数", "損切り", "目標", "売日", "売値", "売却理由",
            "ルール通り", "メモ(買)", "メモ(売)"]
 FEATURES = ["RSI", "CMF", "OBV傾き", "25日線乖離%", "75日線乖離%", "200日線乖離%", "ATR%", "3か月騰落%",
             "売買代金倍率", "業種", "業種スコア", "業種判定", "地合い", "決算まで営業日"]
@@ -95,14 +95,16 @@ def snapshot(code: str, day: pd.Timestamp, earnings: dict | None = None) -> dict
     return out
 
 
-def log_buy(code, price, qty, strategy="swing", stop=None, target=None, note="", day=None, name=""):
+def log_buy(code, price, qty, strategy="swing", stop=None, target=None, note="", day=None, name="",
+            pattern="", paper=False):
     df = load_journal()
     day = pd.Timestamp(day or pd.Timestamp.today().normalize())
     if not name:
         li = load_cached("listing")
         if li is not None and (li["コード"] == code).any():
             name = li.loc[li["コード"] == code, "銘柄"].iloc[0]
-    row = {"id": int(df["id"].max()) + 1 if len(df) else 1, "戦略": strategy, "コード": code, "銘柄": name,
+    row = {"id": int(df["id"].max()) + 1 if len(df) else 1, "戦略": strategy, "型": pattern,
+           "練習": "yes" if paper else "no", "コード": code, "銘柄": name,
            "買日": day, "買値": float(price), "株数": float(qty), "損切り": stop, "目標": target, "メモ(買)": note}
     row.update(snapshot(code, day))
     df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
