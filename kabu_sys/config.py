@@ -131,5 +131,9 @@ class Rules:
     dip_trend_days: int = 120             # dip: 200日線が半年前より上（長期は上昇中）
     dip_min_turnover: float = 1e7         # dip: 売買代金1千万円以上（S株の少額なら十分）
     dip_turn_up: bool = True              # dip: 前日より高く引けた（下げ止まりを待つ）
+    # ---- 配当の質（別のスクリーニングの条件をそのまま使えるように）
+    div_growth_years: int = 0             # 直近N年、年間の普通配当が毎年 前年以上（0なら使わない）
+    div_growth_strict: bool = False       # True: 毎年増配（据え置き不可） / False: 減配なし（据え置き可）
+    yield_max: float | None = None        # 利回りの上限（例 5.0。高すぎる利回りは減配の前ぶれのことがある）
 
     extra: dict = field(default_factory=dict)

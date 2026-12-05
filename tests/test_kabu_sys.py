@@ -98,3 +98,13 @@ def test_review_r_multiple_and_mae_mfe():
     assert abs(e["MAE_R"].iloc[0] + 0.8) < 1e-9 and abs(e["MFE_R"].iloc[0] - 2.4) < 1e-9
     s = summary(e)
     assert s["回数"] == 1 and s["勝率%"] == 100
+
+
+def test_div_streak():
+    import types
+    from kabu_sys.backtest import div_streak
+    idx = pd.bdate_range("2015-01-01", periods=245 * 7)
+    vals = np.repeat([10, 12, 12, 14, 16, 18, 20], 245).astype(float)
+    p = types.SimpleNamespace(f={"ttm_div": pd.DataFrame({"A": vals}, index=idx)})
+    ge, gt = div_streak(p, False).iloc[-1, 0], div_streak(p, True).iloc[-1, 0]
+    assert ge == 6 and gt == 4  # 据え置き(12→12)があるので「毎年増配」は4年

@@ -163,6 +163,36 @@ def by_stock(p: Panel, sec_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def div_streak(p: Panel, strict: bool) -> pd.DataFrame:
+    """各日時点で「年間の普通配当が前年以上（strict なら前年超）」が何年続いているか（最大6年）.
+
+    直近12か月の普通配当（特別配当は除く）を1年(245営業日)ずつさかのぼって比べる。
+    """
+    key = "_streak_gt" if strict else "_streak_ge"
+    if key not in p.f:
+        t = p.f["ttm_div"]
+        n = pd.DataFrame(0, index=t.index, columns=t.columns)
+        alive = pd.DataFrame(True, index=t.index, columns=t.columns)
+        for k in range(1, 7):
+            a, b = t.shift(245 * (k - 1)), t.shift(245 * k)
+            step = (a > b * 1.001) if strict else (a >= b * 0.995)
+            alive &= step.fillna(False) & (b > 0).fillna(False)
+            n += alive.astype(int)
+        p.f[key] = n
+    return p.f[key]
+
+
+def div_quality(p: Panel, rules: Rules) -> pd.DataFrame:
+    """配当の質の条件（連続増配/減配なし・利回り上限）. 条件がなければ全部 True."""
+    f = p.f
+    ok = f["Close"].notna()
+    if rules.div_growth_years:
+        ok &= div_streak(p, rules.div_growth_strict) >= rules.div_growth_years
+    if rules.yield_max:
+        ok &= f["yield"] <= rules.yield_max
+    return ok
+
+
 def swing_conditions(p: Panel, rules: Rules) -> dict:
     """スイングの買い条件を1つずつ返す（どの条件でどれだけ減るかを見るため）."""
     f = p.f
@@ -208,6 +238,8 @@ def _dip_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
         f"200日線の−{rules.dip_long_band:.0%}以内": c >= s200 * (1 - rules.dip_long_band),
         f"直近5日にRSI{rules.dip_rsi_max:.0f}以下": rsi_low5 <= rules.dip_rsi_max,
     }
+    if rules.div_growth_years or rules.yield_max:
+        conds["配当の質(連続増配・利回り上限)"] = div_quality(p, rules)
     if rules.dip_turn_up:
         conds["前日より高く引けた"] = c > c.shift()
     if rules.sector_flow_swing == "inflow":
@@ -321,10 +353,14 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         cuts = p.cut_dates[code]
         return not ((cuts <= d) & (cuts > d - pd.Timedelta(days=365 * max(need, 1)))).any()
 
+    dq = div_quality(p, rules) if (rules.div_growth_years or rules.yield_max) else None
+
     def core_eligible(i) -> list:
         y, ya, r63 = f["yield"].iloc[i], f["yield_avg5"].iloc[i], f["ret63"].iloc[i]
         ok = p.fund_ok & (y >= rules.yield_min) & (y >= ya * rules.buy_yield_ratio) & (r63 <= rules.theme_3m_return)
         ok &= ~p.buzz.iloc[i].reindex(ok.index).fillna(False)
+        if rules.div_growth_years or rules.yield_max:
+            ok &= dq.iloc[i].reindex(ok.index).fillna(False)
         if rules.sector_flow_core:  # 資金流出が続いている業種は、流出が止まるまで待つ
             out_sec = p.sec_outflow.iloc[i]
             ok &= ~p.sector.reindex(ok.index).map(out_sec).fillna(False).astype(bool)
