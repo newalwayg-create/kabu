@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import dataclasses
+
 import math
 from dataclasses import dataclass, field
 
@@ -332,12 +334,33 @@ def _pattern_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
     return conds
 
 
+# 組み合わせ（swing_style="dip+kenri"）の時、各パターンに上書きする設定
+PATTERN_OVERRIDES = {
+    "kenri": {"kenri_from": 30, "kenri_to": 50, "exit_before_exdiv": 2},
+}
+
+
 def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
     sig = None
     for v in swing_conditions(p, rules).values():
         v = v.fillna(False) if hasattr(v, "fillna") else v
         sig = v.copy() if sig is None else (sig & v.values)
     return sig
+
+
+def pattern_rules(rules: Rules, style: str) -> Rules:
+    ex = {**rules.extra, **PATTERN_OVERRIDES.get(style, {})} if "+" in rules.swing_style else rules.extra
+    return dataclasses.replace(rules, swing_style=style, extra=ex)
+
+
+def swing_signal_styles(p: Panel, rules: Rules) -> pd.DataFrame:
+    """各日・各銘柄で、どのパターンの買いシグナルか（なければ空文字）. 先に書いたパターンが優先."""
+    out = None
+    for st in rules.swing_style.split("+"):
+        sg = swing_signals(p, pattern_rules(rules, st))
+        lab = pd.DataFrame(np.where(sg.values, st, ""), sg.index, sg.columns)
+        out = lab if out is None else out.where(out != "", lab)
+    return out
 
 
 # ------------------------------------------------------------------ 本体
@@ -363,6 +386,7 @@ class Swing:
     entry_i: int
     atr: float = 0.0
     high: float = 0.0
+    style: str = ""
 
 
 @dataclass
@@ -383,7 +407,8 @@ class State:
 def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) -> dict:
     f = p.f
     cal = p.cal
-    sig = swing_signals(p, rules)
+    sty = swing_signal_styles(p, rules)
+    sig = sty != ""
     O, H, L, C, CF = f["Open"], f["High"], f["Low"], f["Close"], f["Close_ff"]
     rets = CF.pct_change(fill_method=None)
     i0 = int(cal.searchsorted(pd.Timestamp(rules.start)))
@@ -596,7 +621,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             if code in s.core and O[code].iat[i] == O[code].iat[i]:
                 sell_core(code, float(O[code].iat[i]), i, pending_exits_reason.get(code, ""))
             pending_exits.discard(code)
-        for code, stop_d, tgt_pct in pending_swing_entries:
+        for code, stop_d, tgt_pct, style in pending_swing_entries:
             o = O[code].iat[i]
             if o != o or code in s.swings:
                 continue
@@ -611,8 +636,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 continue
             s.swing_cash -= sh * o_f
             s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i,
-                                   atr=stop_d / rules.stop_atr, high=o_f)
-            log_trades.append({"日付": d, "区分": "スイング買", "コード": code, "株数": sh,
+                                   atr=stop_d / rules.stop_atr, high=o_f, style=style)
+            log_trades.append({"日付": d, "区分": "スイング買", "型": style, "コード": code, "株数": sh,
                                "金額": round(sh * o_f), "価格": round(o_f, 1),
                                "損切り": round(o_f - stop_d, 1), "目標": round(o_f * (1 + tgt_pct), 1)})
         pending_swing_entries = []
@@ -694,7 +719,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 why = "利確"
             elif ne <= rules.earnings_exit_gap:
                 why = "決算前"
-            elif rules.extra.get("exit_before_exdiv") and p.days_to_exdiv[code].iat[i] <= rules.extra["exit_before_exdiv"]:
+            elif (ebx := pattern_rules(rules, w.style or rules.swing_style).extra.get("exit_before_exdiv")) and p.days_to_exdiv[code].iat[i] <= ebx:
                 why = "権利落ち前"
             elif i - w.entry_i >= rules.time_stop_days:
                 why = "期限"
@@ -762,7 +787,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 cl, a = float(C[c].iat[i]), float(f["atr"][c].iat[i])
                 stop_d = min(rules.stop_atr * a, rules.stop_max_pct * cl)
                 tgt = float(np.clip(rules.target_atr * a / cl, rules.target_min_pct, rules.target_max_pct))
-                pending_swing_entries.append((c, stop_d, tgt))
+                pending_swing_entries.append((c, stop_d, tgt, sty[c].iat[i]))
         # ---- お小遣いモード: 過去12か月の税引後所得が月3万を超えていれば引き出す
         if withdraw and d.day >= 25 and withdraw_flag != ym and len(log_month) >= 13:
             withdraw_flag = ym
