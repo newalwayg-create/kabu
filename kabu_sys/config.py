@@ -122,5 +122,14 @@ class Rules:
     max_beta: float | None = None         # コアのベータ上限（下落を浅くする試算用）
     stages: tuple = (10_000, 20_000, 30_000)  # 月1万→2万→3万の段階目標
     flex_swing: bool = False              # 入金は全額スイング待機 → 次の給料日まで使われなかった分はコアへ
+    # ---- スイングの型（第3版）
+    swing_style: str = "trend"            # trend: 上昇中の浅い押し目 / dip: 高配当株の深い押し目（洋シヤター・TYK型）
+    dip_yield_min: float = 3.0            # dip: 配当利回り3%以上
+    dip_drop_min: float = 0.08            # dip: 直近60日の高値から8%以上下げた
+    dip_long_band: float = 0.08           # dip: 200日線の−8%以内（長期線まで押したが、割り込みすぎていない）
+    dip_rsi_max: float = 40.0             # dip: 直近5日に RSI 40以下（売られすぎ）
+    dip_trend_days: int = 120             # dip: 200日線が半年前より上（長期は上昇中）
+    dip_min_turnover: float = 1e7         # dip: 売買代金1千万円以上（S株の少額なら十分）
+    dip_turn_up: bool = True              # dip: 前日より高く引けた（下げ止まりを待つ）
 
     extra: dict = field(default_factory=dict)

@@ -10,12 +10,12 @@ import pandas as pd
 from .config import BENCHMARKS, DATA
 
 
-MIN_MCAP_OKU = 300  # 時価総額300億円以上（全保連・椿本チエインのような中型株を含む）
+MIN_MCAP_OKU = 50  # 時価総額50億円以上（東洋シヤッター・TYK のような小型の高配当株も含む。S株なら少額で買える）
 MARKETS = ("東証PRM", "東証STD")
 
 
 def universe() -> dict[str, str]:
-    """東証プライム・スタンダードの時価総額300億円以上（33業種つき一覧から）."""
+    """東証プライム・スタンダードの時価総額 MIN_MCAP_OKU 億円以上（33業種つき一覧から）."""
     from .listing import fetch_listing
     li = fetch_listing()
     li = li[li["市場"].isin(MARKETS) & (li["時価総額億"] >= MIN_MCAP_OKU) & li["コード"].str.match(r"^\d{4}$")]
@@ -125,6 +125,14 @@ def get_all(refresh: bool = False, earnings_for: list | None = None):
     if prices is None:
         prices = download_prices(list(u))
         save_cached("prices_v2", prices)
+    else:
+        miss = [c for c in u if c not in prices and c not in prices.get("_none", set())]
+        if miss:  # 対象を広げた時は足りない銘柄だけ取りに行く
+            new = download_prices(miss)
+            prices.update(new)
+            prices["_none"] = set(prices.get("_none", set())) | {c for c in miss if c not in new}
+            save_cached("prices_v2", prices)
+    prices = {k: v for k, v in prices.items() if k != "_none"}
     ed = load_cached("earnings") or {}
     if earnings_for:
         miss = [c for c in earnings_for if c not in ed and c in prices]

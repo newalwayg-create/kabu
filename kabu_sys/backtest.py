@@ -172,6 +172,8 @@ def swing_conditions(p: Panel, rules: Rules) -> dict:
     touch = (((lo - f["sma25"]).abs() <= b * f["sma25"]) | ((lo - f["sma75"]).abs() <= b * f["sma75"]))
     touch = touch.astype(float).rolling(ex.get("touch_days", 3), min_periods=1).max() > 0
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
+    if rules.swing_style == "dip":
+        return _dip_conditions(p, rules, ok)
     conds = {
         "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
         "流動性(売買代金5千万円以上)": f["turnover"] >= ex.get("min_turnover", 5e7),
@@ -184,6 +186,30 @@ def swing_conditions(p: Panel, rules: Rules) -> dict:
         "OBV上昇": (f["obv_slope"] > 0) if not ex.get("no_obv") else c.notna(),
         "陽線": (c > f["Open"]) if not ex.get("no_up_day") else c.notna(),
     }
+    if rules.sector_flow_swing == "inflow":
+        conds["業種が資金流入"] = by_stock(p, p.sec_inflow).fillna(False)
+    elif rules.sector_flow_swing == "not_outflow":
+        conds["業種が資金流出でない"] = ~by_stock(p, p.sec_outflow).fillna(False)
+    return conds
+
+
+def _dip_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
+    """高配当株の深い押し目（長期は上昇中・高値から下げて長期線付近・売られすぎ・下げ止まり）."""
+    f = p.f
+    c, s200 = f["Close"], f["sma200"]
+    rsi_low5 = f["rsi"].rolling(5, min_periods=1).min()
+    conds = {
+        "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
+        f"売買代金{rules.dip_min_turnover / 1e4:.0f}万円以上": f["turnover"] >= rules.dip_min_turnover,
+        "急に話題でない": ~p.buzz,
+        f"配当利回り{rules.dip_yield_min:.0f}%以上": f["yield"] >= rules.dip_yield_min,
+        "200日線が半年前より上": s200 > s200.shift(rules.dip_trend_days),
+        f"60日高値から{rules.dip_drop_min:.0%}以上下げた": c <= f["High"].rolling(60).max() * (1 - rules.dip_drop_min),
+        f"200日線の−{rules.dip_long_band:.0%}以内": c >= s200 * (1 - rules.dip_long_band),
+        f"直近5日にRSI{rules.dip_rsi_max:.0f}以下": rsi_low5 <= rules.dip_rsi_max,
+    }
+    if rules.dip_turn_up:
+        conds["前日より高く引けた"] = c > c.shift()
     if rules.sector_flow_swing == "inflow":
         conds["業種が資金流入"] = by_stock(p, p.sec_inflow).fillna(False)
     elif rules.sector_flow_swing == "not_outflow":
