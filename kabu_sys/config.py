@@ -28,6 +28,8 @@ EXTRA_UNIVERSE = {
 DIP_PRESET = dict(swing_style="dip", sector_flow_swing="off", div_growth_years=5, yield_max=5.0,
                   stop_atr=2.5, stop_max_pct=0.08, target_atr=4.0, target_min_pct=0.10, target_max_pct=0.15,
                   time_stop_days=40, extra={"no_flow_exit": 1})
+# 正式なスイング: ①高配当の押し目買い ＋ ②権利取り前の先回り（①を優先）
+SWING_OFFICIAL = {**DIP_PRESET, "swing_style": "dip+kenri"}
 
 THEME_BLACKLIST = set(
     "8035 6857 6920 7735 6146 6723 4062 6526 "   # 半導体
@@ -65,7 +67,8 @@ class Rules:
 
     # ---- ファンダ（現在値で判定。バックテストでは後知恵バイアスあり）
     roe_min: float = 8.0
-    equity_ratio_min: float = 40.0
+    op_margin_min: float = 5.0          # 営業利益率5%以上（金融は除く。データがない銘柄も不合格）
+    equity_ratio_min: float = 50.0       # 自己資本比率50%以上（金融は除く）
     payout_max: float = 60.0
     piotroski_min: int = 6
     per_max_theme: float = 40.0

@@ -1,7 +1,7 @@
 """ファンダメンタルズ選別（Yahoo Finance の年次決算・現在値）.
 
 全部通過しないと不可:
-  ROE ≥ 8% / 営業利益が3年前以上 / 自己資本比率 ≥ 40% / 営業CFが全期プラス /
+  ROE ≥ 8% / 営業利益が3年前以上 / 自己資本比率 ≥ 50% / 営業利益率 ≥ 5% / 営業CFが全期プラス /
   配当性向 ≤ 60% / Piotroski Fスコア ≥ 6 / テーマ株でない
 金融（銀行・保険・証券・リース）は自己資本比率・営業CF・Fスコアの代わりに ROE と増益で判定。
 割安度（PER・PBR）は表示し、業種中央値との比較は live スクリーンで使う。
@@ -73,6 +73,9 @@ def piotroski(inc, bs, cf) -> float:
     return float(score)
 
 
+FUND_CACHE = "fundamentals_v3"  # v3: 営業利益率を追加
+
+
 def fetch_one(code: str) -> dict:
     import yfinance as yf
 
@@ -97,19 +100,22 @@ def fetch_one(code: str) -> dict:
     r["営業CF全期プラス"] = bool(len(ocf) and (ocf > 0).all())
     r["配当性向%"] = (abs(divpaid.iloc[-1]) / ni.iloc[-1] * 100) if len(divpaid) and len(ni) and ni.iloc[-1] > 0 else np.nan
     r["Fスコア"] = piotroski(inc, bs, cf)
+    oi, rev = _row(inc, "Operating Income"), _row(inc, "Total Revenue", "Operating Revenue")
+    r["売上高(億)"] = rev.iloc[-1] / 1e8 if len(rev) else np.nan
+    r["営業利益率%"] = (oi.iloc[-1] / rev.iloc[-1] * 100) if len(oi) and len(rev) and rev.iloc[-1] > 0 else np.nan
     return r
 
 
 def fetch_all(codes, refresh=False) -> pd.DataFrame:
     """未取得の銘柄だけ取りに行き、途中経過も保存する（件数が多いため）."""
-    df = None if refresh else load_cached("fundamentals_v2")
+    df = None if refresh else load_cached(FUND_CACHE)
     have = set() if df is None else set(df["コード"])
     miss = [c for c in codes if c not in have]
     rows = [] if df is None else df.to_dict("records")
     for k in range(0, len(miss), 80):
         with ThreadPoolExecutor(4) as ex:
             rows += list(ex.map(fetch_one, miss[k:k + 80]))
-        save_cached("fundamentals_v2", pd.DataFrame(rows))
+        save_cached(FUND_CACHE, pd.DataFrame(rows))
     df = pd.DataFrame(rows)
     return df[df["コード"].isin(codes)].reset_index(drop=True)
 
@@ -149,6 +155,8 @@ def screen(df: pd.DataFrame, rules: Rules, listing: pd.DataFrame | None = None,
     ok = (d["ROE%"] >= rules.roe_min) & d["営業増益"] & ~d["テーマ除外"]
     ok &= d["配当性向%"].isna() | (d["配当性向%"] <= rules.payout_max)
     nonfin = (d["自己資本比率%"] >= rules.equity_ratio_min) & d["営業CF全期プラス"] & (d["Fスコア"] >= rules.piotroski_min)
+    if "営業利益率%" in d:
+        nonfin &= d["営業利益率%"] >= rules.op_margin_min
     d["ファンダ合格"] = ok & (fin | nonfin)
     med = d.groupby("業種")["PER"].transform("median")
     d["割安(PER≦業種中央値&PBR≦1.5)"] = (d["PER"] <= med) & (d["PBR"] <= 1.5)

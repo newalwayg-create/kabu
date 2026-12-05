@@ -16,7 +16,7 @@ import json
 import pandas as pd
 
 from . import backtest as B
-from .config import ROOT, Rules
+from .config import SWING_OFFICIAL, ROOT, Rules
 from .journal import from_backtest
 from .review import diagnostics, enrich_trades, summary
 
@@ -24,13 +24,14 @@ REGISTRY = ROOT / "journal" / "lab_registry.csv"
 SPLIT = "2022-01-01"
 # 今のスイングのルール（計画で使っているもの）
 BASELINE = dict(start="2017-07-01", initial_cash=5_000_000, monthly_contribution=0, core_share=0.8,
-                max_beta=0.7, sector_flow_swing="not_outflow")
+                max_beta=0.7, **SWING_OFFICIAL)
 # 診断とは別に、毎回必ず試す定番の仮説
 STANDING = {
     "地合い悪化時はスイングを止める": {"extra": {"block_weak": 1}},
-    "業種が資金流入中の時だけ買う": {"sector_flow_swing": "inflow"},
+    "業種が資金流出中の時は買わない": {"sector_flow_swing": "not_outflow"},
     "決算まで25営業日以上ある時だけ買う": {"earnings_entry_gap": 25},
-    "RSIの範囲を35〜50にする": {"rsi_low": 35, "rsi_high": 50},
+    "利確を+15〜20%・最長60日にする": {"target_min_pct": 0.15, "target_max_pct": 0.20, "time_stop_days": 60},
+    "買いの合図を2日続伸にする": {"extra": {"trigger": "up2"}},
 }
 
 
@@ -46,8 +47,8 @@ def _ohlc_getter(P):
 
 def evaluate(P, overrides: dict) -> pd.DataFrame:
     kw = {**BASELINE, **overrides}
-    if "extra" in overrides:
-        kw["extra"] = {**overrides["extra"]}
+    if "extra" in overrides:  # 基準の extra（資金流出で早売りしない等）に足す
+        kw["extra"] = {**BASELINE.get("extra", {}), **overrides["extra"]}
     res = B.run(P, dataclasses.replace(Rules(), **kw))
     t = from_backtest(res["trades"], P)
     return enrich_trades(t, _ohlc_getter(P)) if len(t) else t

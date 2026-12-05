@@ -15,7 +15,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from . import backtest as B  # noqa: E402
-from .config import OUT, Rules  # noqa: E402
+from .config import OUT, SWING_OFFICIAL, Rules  # noqa: E402
 from .data import get_all, world_index  # noqa: E402
 from .fundamentals import fetch_all, screen  # noqa: E402
 from .listing import fetch_listing  # noqa: E402
@@ -118,6 +118,7 @@ def run_all():
         "④③＋トレーリングストップ": dict(sector_flow_swing="inflow", trail=True),
         "⑤④＋業種が流出に転じたら売る": dict(sector_flow_swing="inflow", trail=True, sector_flow_exit=True),
         "⑥S株＋業種流出中を避けるだけ": dict(sector_flow_swing="not_outflow"),
+        "⑦正式: 高配当の押し目買い＋権利取り前": dict(SWING_OFFICIAL),
     }
     sw_res, sw_rows = {}, []
     for k, v in sw_variants.items():
@@ -167,8 +168,8 @@ def run_all():
     main["trades"].to_csv(OUT / "trades.csv", index=False, encoding="utf-8-sig")
     main["rebal"].to_csv(OUT / "rebalance_metrics.csv", index=False, encoding="utf-8-sig")
 
-    # ---- 計画（毎月5万円 = 個別4万＋つみたて1万）。スイングは⑥（流出業種を避ける）で実施
-    plan_swing = "⑥S株＋業種流出中を避けるだけ"
+    # ---- 計画（毎月5万円 = 個別4万＋つみたて1万）。スイングは正式ルール⑦で実施
+    plan_swing = "⑦正式: 高配当の押し目買い＋権利取り前"
     core_cfg = {k: v for k, v in alloc[main_key].items() if k not in ("core_share", "max_swing_positions")}
     plan_md, plan = plan_section(P, base, core_cfg, sw_variants[plan_swing], plan_swing)
 
@@ -325,7 +326,7 @@ def index_sleeve(cal: pd.DatetimeIndex, idx: pd.Series, monthly: float, start: s
 
 def plan_section(P, base, core_cfg, swing_cfg, swing_name) -> tuple[list, dict]:
     """あなたの計画: 毎月5万円 = 個別4万（シグナルがあればスイング、残りは次の給料日にコアへ）＋つみたて1万."""
-    r = dataclasses.replace(base, monthly_contribution=PLAN_IND, flex_swing=True, **core_cfg, **swing_cfg)
+    r = dataclasses.replace(base, **{**core_cfg, **swing_cfg, "monthly_contribution": PLAN_IND, "flex_swing": True})
     res = B.run(P, r)
     d = res["daily"]
     idx = world_index()
@@ -354,8 +355,8 @@ def plan_section(P, base, core_cfg, swing_cfg, swing_name) -> tuple[list, dict]:
     yr.index = yr.index.year
 
     # 将来: 個別（固定資金での月次リターン）とつみたて（全世界株）を同じ月で並べ替え
-    fx = B.run(P, dataclasses.replace(base, initial_cash=FIXED, monthly_contribution=0, core_share=0.8,
-                                      **core_cfg, **swing_cfg))
+    fx = B.run(P, dataclasses.replace(base, **{**core_cfg, **swing_cfg, "initial_cash": FIXED,
+                                               "monthly_contribution": 0, "core_share": 0.8}))
     m_ind = B.stats(fx["daily"]["総資産"], _flows(fx["daily"]), base.rf)["月次リターン"]
     m_idx = idx.resample("ME").last().pct_change().reindex(m_ind.index).fillna(0)
     a_ind = (1 + m_ind).prod() ** (12 / len(m_ind)) - 1
@@ -607,22 +608,24 @@ RULES_MD = """| 区分 | ルール |
 |---|---|
 | 資金 | 毎月5万円 = 個別株4万＋つみたて投資枠1万（全世界株式の投信）。個別4万は給料日にスイング待機 → 使われなかった分は次の給料日にコアへ。生活防衛資金（約50万円）は別に確保 |
 | 口座 | コア=NISA成長投資枠を優先／スイング=特定口座。どちらもS株（単元未満株）で可 |
-| 対象 | 東証プライム・スタンダード、時価総額300億円以上（全保連・椿本チエインのような中型株を含む）。業種は東証33業種 |
+| 対象 | 東証プライム・スタンダード、時価総額50億円以上（東洋シヤッター・TYKのような小型の高配当株も含む）。業種は東証33業種 |
 | テーマ株除外 | ①主力事業が半導体・サイバー・AI・量子・宇宙・防衛・データセンター・暗号資産（四季報の特色の冒頭で判定）＋手動リスト ②業績が伴わない（赤字・PER40倍超） ③急に話題（売買代金が平常の3倍＋3か月で+30% → 120営業日除外） |
-| ファンダ（全部必須） | ROE≥8%／営業利益が3年前以上／自己資本比率≥40%／営業CFが全期プラス／配当性向≤60%／Piotroski Fスコア≥6（金融4業種はROE・増益・配当性向のみ） |
+| ファンダ（全部必須） | ROE≥8%／営業利益が3年前以上／自己資本比率≥50%／営業利益率≥5%／営業CFが全期プラス／配当性向≤60%／Piotroski Fスコア≥6（金融4業種はROE・増益・配当性向のみ） |
 | 資金フロー | 33業種ごとに「20日相対リターン」と「売買代金シェアの増え方」から流入/中立/流出を判定 |
-| コア買い | 利回り≥3% かつ 5年無減配（上場5年未満は上場来無減配・配当2年以上） かつ 利回り≥その銘柄の過去5年平均（安い） かつ その業種が資金流出中でない |
+| コア買い | 利回り3〜5% かつ 5年無減配（特別配当は除いて判定） かつ 利回り≥その銘柄の過去5年平均（安い） かつ その業種が資金流出中でない |
 | コア配分 | 給料日ごとにシャープ最大化（Ledoit-Wolf共分散・縮小推定）。1銘柄≤総資産15%、1業種(33業種)≤25%、相関0.7超は追加しない、分散比率≥1.25 |
 | コア売り | 減配で売る／利回りが過去平均の65%未満（大きく割高）で利確／上限超過分は削る。割安株がない月は現金で待つ（ETFは使わない） |
-| スイング買い | 業種が資金流入中、200日線より上で25日・75日線まで押した、RSI30〜45、陽線、CMF>0かつOBV上昇、次の決算まで15営業日以上、権利落ち前5営業日は買わない、急に話題の銘柄は除外 |
-| スイング売り | 終値で判定→翌寄付きで売る（S株は逆指値不可）: −2ATR（最大−5%）で損切り／+3ATR（8〜12%）で利確／30営業日で手仕舞い／決算5営業日前に手仕舞い |
+| スイング買い（共通） | ファンダ合格・テーマ外／利回り3〜5%・5年無減配／売買代金1千万円以上／急に話題でない／次の決算まで15営業日以上／権利落ち前5営業日は買わない |
+| ①高配当の押し目買い（優先） | 200日線が半年前より上／60日高値から8%以上下げた／200日線の−8%以内／直近5日にRSI40以下／前日より高く引けたら翌寄付きで買う |
+| ②権利取り前の先回り | 権利落ちの30〜50営業日前／75日線より上／前日より高く引けたら翌寄付きで買い、権利落ちの2営業日前に売る |
+| スイング売り | 終値で判定→翌寄付きで売る（S株は逆指値不可）: −2.5ATR（最大−8%）で損切り／+4ATR（10〜15%）で利確／40営業日で手仕舞い／決算5営業日前に手仕舞い |
 | サイズ | 1回の損失は総資産の1%まで。同時保有4銘柄まで。地合い悪化（日経平均が200日線割れ or 20日ボラ>30%）で半分 |
 | 損失制限 | 月初比−2%でその月の新規スイング停止。高値から−10%で20営業日停止 |
 | 評価 | 給料日ごとにシャープ・分散比率・実効銘柄数・平均/最大相関・ベータ・現金比率・最大銘柄/業種比率を記録 |
 | 目標 | 月1万→2万→3万円の段階目標。過去12か月の税引後所得（配当+確定益）が目標を超えたら、その額を毎月引き出してよい |"""
 
 LIMITS_MD = """- **後知恵バイアス**: 財務指標（ROE・自己資本比率など）は今の値で全期間を選別している。成績は実際より良く出やすい。配当・株価・テクニカル・資金フローは当時のデータだけで判定。
-- **生存バイアス**: 今も上場している銘柄だけ。時価総額300億円の基準も今の値で判定。
+- **生存バイアス**: 今も上場している銘柄だけ。時価総額50億円の基準も今の値で判定。
 - **期間の偏り**: 2023〜2026年は日本の高配当・バリュー株が強かった。「控えめ（年5%）」も併記。
 - **テーマ判定**: 四季報の特色（今の文章）とSNS代わりの出来高急増で判定。X（旧Twitter）の話題量そのものは取得していない。
 - **資金フロー**: 33業種の相対リターンと売買代金シェアで判定。信用残・投資部門別売買は使っていない。
