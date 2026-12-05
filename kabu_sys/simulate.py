@@ -632,34 +632,61 @@ LIMITS_MD = """- **後知恵バイアス**: 財務指標（ROE・自己資本比
 - 将来の成績を保証するものではない。"""
 
 
-def dip_now(P, names: dict) -> str:
-    """高配当の深い押し目（dip型）: 直近の終値で条件をいくつ満たしているか."""
+def project_live(P, prices: dict, earnings: dict) -> None:
+    """最終日の「次の決算・次の権利落ちまで何営業日か」を、去年の日付+1年で見積もって埋める（画面表示用）."""
+    last = P.cal[-1]
+    one = pd.DateOffset(years=1)
+
+    def nxt(dates):
+        dates = [pd.Timestamp(d) for d in dates]
+        fut = [d for d in dates if d > last] + [d + one for d in dates if d <= last < d + one]
+        return int(np.busday_count(last.date(), min(fut).date())) if fut else 9999
+
+    for c in P.codes:
+        if P.days_to_exdiv[c].iat[-1] >= 999:
+            dv = prices[c]["Dividends"]
+            P.days_to_exdiv.loc[last, c] = nxt(dv[dv > 0].index)
+        if P.next_earn[c].iat[-1] >= 999:
+            P.next_earn.loc[last, c] = nxt(earnings.get(c, []))
+
+
+PATTERN_NAMES = {"dip": "高配当の押し目買い", "kenri": "権利取り前の先回り（権利落ちの30〜50営業日前に買い、2日前に売る）"}
+
+
+def pattern_now(P, names: dict, style: str) -> str:
+    """スイングの型ごとに、直近の終値で条件をそろえた銘柄（買いシグナル／下げ止まり待ち）."""
     import dataclasses as dc
     from .config import DIP_PRESET
-    r = dc.replace(Rules(), **DIP_PRESET)
+    r = B.pattern_rules(dc.replace(Rules(), **{**DIP_PRESET, "swing_style": "dip+kenri"}), style)
     conds = B.swing_conditions(P, r)
-    last = {k: v.fillna(False).iloc[-1] for k, v in conds.items()}
-    df = pd.DataFrame(last)
-    must = [k for k in df.columns if k != "前日より高く引けた"]
-    near = df[df[must].all(axis=1)]  # あとは「前日より高く引けた（下げ止まり）」を待つだけの銘柄も出す
+    df = pd.DataFrame({k: v.fillna(False).iloc[-1] for k, v in conds.items()})
+    trig = "前日より高く引けた"
+    must = [k for k in df.columns if k != trig]
+    near = df[df[must].all(axis=1)]
     f = P.f
     rows = []
     for c in near.index:
         cl, a = f["Close"][c].ffill().iat[-1], f["atr"][c].ffill().iat[-1]
         stop = min(r.stop_atr * a, r.stop_max_pct * cl)
         tgt = float(np.clip(r.target_atr * a / cl, r.target_min_pct, r.target_max_pct))
-        miss = [k for k in df.columns if not near.at[c, k]]
-        ne = int(P.next_earn[c].iat[-1])
-        rows.append({"コード": c, "銘柄": names.get(c, ""), "判定": "買いシグナル" if not miss else "下げ止まり待ち", "終値": cl, "利回り%": round(f["yield"][c].ffill().iat[-1], 2),
-                     "RSI": round(f["rsi"][c].ffill().iat[-1], 1), "損切り目安": round(cl - stop), "目標目安": round(cl * (1 + tgt)),
-                     "減配なし年数": int(B.div_streak(P, False)[c].iat[-1]), "決算まで営業日": ne if ne < 999 else "不明(要確認)"})
+        ne, nx = int(P.next_earn[c].iat[-1]), int(P.days_to_exdiv[c].iat[-1])
+        warn = []
+        if ne < r.earnings_entry_gap:
+            warn.append("決算が近いので見送り")
+        if nx <= r.exdiv_block_days:
+            warn.append("権利落ち直前なので見送り")
+        rows.append({"コード": c, "銘柄": names.get(c, ""),
+                     "判定": ("見送り" if warn else "買いシグナル") if near.at[c, trig] else "下げ止まり待ち",
+                     "終値": cl, "利回り%": round(f["yield"][c].ffill().iat[-1], 2), "RSI": round(f["rsi"][c].ffill().iat[-1], 1),
+                     "損切り目安": round(cl - stop), "目標目安": round(cl * (1 + tgt)),
+                     "決算まで(見込み)": ne if ne < 999 else "不明", "権利落ちまで(見込み)": nx if nx < 999 else "不明",
+                     "注意": "・".join(warn)})
     t = pd.DataFrame(rows)
     if len(t):
-        t = t.sort_values(["判定", "RSI"], ascending=[False, True])
-    head = (f"## 高配当の深い押し目（dip型スイング）— {P.cal[-1].date()} 引け時点\n\n"
-            "条件: ファンダ合格・テーマ外 / 売買代金1千万円以上 / 利回り3〜5% / 減配なし5年 / 200日線が半年前より上 / "
-            "60日高値から8%以上下げた / 200日線の−8%以内 / 直近5日にRSI40以下 / 前日より高く引けた\n"
-            "買いシグナルは翌営業日の寄付きで買う。損切りは終値ベース、40営業日で期限、決算5営業日前に手仕舞い。\n\n")
+        t = t.assign(_o=t["判定"].map({"買いシグナル": 0, "見送り": 1, "下げ止まり待ち": 2})).sort_values(["_o", "RSI"]).drop(columns="_o")
+    head = (f"## {PATTERN_NAMES[style]} — {P.cal[-1].date()} 引け時点\n\n条件: " + " / ".join(must + [trig]) + "\n\n"
+            "買いシグナルは翌営業日の寄付きで買う。損切りは終値ベース、40営業日で期限、決算5営業日前に手仕舞い。"
+            "決算日・権利落ち日は去年の日付からの見込みなので、会社の発表で確かめる。\n\n")
     return head + (t.to_markdown(index=False) if len(t) else "（該当なし）")
 
 
@@ -667,8 +694,10 @@ def main_screen():
     base = Rules()
     u, prices, earn, fund, listing = load(base)
     P = B.build_panel(prices, earn, fund, base)
+    project_live(P, prices, earn)
     OUT.mkdir(parents=True, exist_ok=True)
     names = dict(zip(listing["コード"], listing["銘柄"]))
-    txt = sector_flow_now(P) + "\n\n" + dip_now(P, names) + "\n\n" + screen_now(P, fund, names, base)
+    txt = (sector_flow_now(P) + "\n\n" + pattern_now(P, names, "dip") + "\n\n" + pattern_now(P, names, "kenri")
+           + "\n\n" + screen_now(P, fund, names, base))
     (OUT / "screen_now.md").write_text(txt, encoding="utf-8")
     print(txt)

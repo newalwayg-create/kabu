@@ -243,7 +243,7 @@ def _dip_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
         f"直近5日にRSI{rules.dip_rsi_max:.0f}以下": rsi_low5 <= rules.dip_rsi_max,
     }
     if rules.div_growth_years or rules.yield_max:
-        conds["配当の質(連続増配・利回り上限)"] = div_quality(p, rules)
+        conds["配当の質(減配なし・利回り上限)"] = div_quality(p, rules)
     ex = rules.extra
     if ex.get("dryup"):
         v = f["Volume"]
