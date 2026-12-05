@@ -207,7 +207,7 @@ def swing_conditions(p: Panel, rules: Rules) -> dict:
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
     if rules.swing_style == "dip":
         return _dip_conditions(p, rules, ok)
-    if rules.swing_style in ("value", "kenri", "restart", "breakout", "rsi2", "rotation", "pead"):
+    if rules.swing_style in ("value", "kenri", "restart", "breakout", "rsi2", "rotation", "pead", "macdrsi"):
         return _pattern_conditions(p, rules, ok)
     conds = {
         "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
@@ -350,6 +350,13 @@ def _pattern_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
         r20 = c / c.shift(20) - 1
         conds["業種の中で強い（20日騰落が業種平均以上）"] = (r20 - p.mkt_ret.rolling(20).sum().values[:, None]) >= sec_ret
         conds["25日線>75日線・25日線より上"] = (c > s25) & (s25 > f["sma75"])
+    elif st == "macdrsi":  # RSIとMACDの組み合わせ: 上昇トレンドで、MACDが0より下でゴールデンクロス＋RSIが50を上抜け
+        m, h = _macd(c)
+        gc = ((h > 0) & (h.shift() <= 0) & (m < 0)).astype(float).rolling(5, min_periods=1).max() > 0
+        r = f["rsi"]
+        conds["200日線より上・200日線が上向き"] = (c > s200) & (s200 > s200.shift(20))
+        conds["直近5日にMACDが0より下でゴールデンクロス"] = gc
+        conds["RSIが50を上抜け"] = (r > 50) & (r.shift() <= 50)
     elif st == "pead":
         ne = p.next_earn
         z = (ne == 0)
