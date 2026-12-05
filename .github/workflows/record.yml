@@ -1,0 +1,63 @@
+# アプリの「記録する」から呼ばれる: journal/trades.csv に1行足してコミットする。
+name: record
+on:
+  workflow_dispatch:
+    inputs:
+      side: { required: true, type: choice, options: [buy, sell] }
+      code: { required: true }
+      price: { required: true }
+      qty: { default: "" }
+      stop: { default: "" }
+      target: { default: "" }
+      pattern: { default: "" }
+      paper: { default: "no" }
+      reason: { default: "" }
+      rule_ok: { default: "yes" }
+      note: { default: "" }
+      name: { default: "" }
+concurrency: { group: kabu-journal, cancel-in-progress: false }
+permissions: { contents: write }
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: 記録
+        env:   # 入力はすべて環境変数経由（コマンドに直接埋め込まない）
+          SIDE: ${{ inputs.side }}
+          CODE: ${{ inputs.code }}
+          PRICE: ${{ inputs.price }}
+          QTY: ${{ inputs.qty }}
+          STOP: ${{ inputs.stop }}
+          TARGET: ${{ inputs.target }}
+          PATTERN: ${{ inputs.pattern }}
+          PAPER: ${{ inputs.paper }}
+          REASON: ${{ inputs.reason }}
+          RULE_OK: ${{ inputs.rule_ok }}
+          NOTE: ${{ inputs.note }}
+          NAME: ${{ inputs.name }}
+        run: |
+          args=(log "$SIDE" "$CODE" "$PRICE")
+          if [ "$SIDE" = buy ]; then
+            args+=("$QTY")
+            if [ -n "$PATTERN" ]; then args+=(--strategy swing --pattern "$PATTERN"); else args+=(--strategy core); fi
+            [ -n "$STOP" ] && args+=(--stop "$STOP")
+            [ -n "$TARGET" ] && args+=(--target "$TARGET")
+            [ "$PAPER" = yes ] && args+=(--paper)
+            [ -n "$NAME" ] && args+=(--name "$NAME")
+          else
+            args+=(--reason "$REASON" --rule-ok "$RULE_OK")
+          fi
+          [ -n "$NOTE" ] && args+=(--note "$NOTE")
+          python -m kabu_sys "${args[@]}"
+      - name: コミット
+        env: { SIDE: "${{ inputs.side }}", CODE: "${{ inputs.code }}" }
+        run: |
+          git config user.name "kabu-app"
+          git config user.email "kabu-app@users.noreply.github.com"
+          git add journal/trades.csv
+          git commit -m "記録: $SIDE $CODE" || exit 0
+          git push
