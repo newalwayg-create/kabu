@@ -19,6 +19,7 @@ b.add_argument("--reason", default="")
 b.add_argument("--rule-ok", default="yes", choices=["yes", "no"])
 b.add_argument("--note", default="")
 b.add_argument("--date")
+b.add_argument("--name", default="", help="銘柄名（アプリからの記録用）")
 b.add_argument("--pattern", default="", choices=["", "dip", "kenri", "rotation", "pead"],
                help="スイングの型（dip=押し目買い / kenri=権利取り前 / rotation=ローテーション / pead=決算後の上昇・観察枠）")
 b.add_argument("--paper", action="store_true", help="練習（お金を入れずに記録だけ）")
@@ -29,6 +30,8 @@ w = sub.add_parser("watch", help="外部の配当株スクリーニング（Exce
 w.add_argument("action", choices=["import"])
 w.add_argument("path")
 sub.add_parser("lab", help="改善の仮説を前半・後半で検証 → journal/lab_registry.csv")
+sub.add_parser("app", help="スマホアプリ用のデータと通知文 → app/data.json, app/notify.json")
+sub.add_parser("update", help="株価を直近1か月分だけ取り直してキャッシュに足す（毎日の自動実行用）")
 a = ap.parse_args()
 
 
@@ -61,7 +64,7 @@ elif a.cmd == "log":
         if a.qty is None:
             raise SystemExit("買いは株数が必要: log buy CODE PRICE QTY")
         row = log_buy(a.code, a.price, a.qty, a.strategy, a.stop, a.target, a.note, a.date,
-                      pattern=a.pattern, paper=a.paper)
+                      name=a.name, pattern=a.pattern, paper=a.paper)
     else:
         row = log_sell(a.code, a.price, a.reason, a.rule_ok, a.note, a.date)
     print({k: v for k, v in row.items() if v == v})
@@ -84,6 +87,14 @@ elif a.cmd == "watch":
     from .watchlist import import_xlsx
     d = import_xlsx(a.path)
     print(d["外部判定"].value_counts().to_string(), "\n→ journal/watchlist.csv")
+elif a.cmd == "app":
+    import json
+    from .appdata import build
+    build()
+    print(json.load(open("app/notify.json", encoding="utf-8")))
+elif a.cmd == "update":
+    from .data import update_recent
+    print(update_recent())
 elif a.cmd == "lab":
     from .lab import run_lab
     print(run_lab(_panel()).round(2).to_string())

@@ -71,6 +71,8 @@ python -m kabu_sys lab        # 改善の仮説を過去データの前半・後
 
 **運用の全体ルール（お金の流れ・銘柄の選び方・売買・守り・スケジュール）は `journal/運用ルールブック.md`。** 振り返りの進め方は `journal/README.md`。
 
+**iPhoneアプリ（毎日1回の売り・買い通知）**: `app/`（画面）、`python -m kabu_sys app`（データ作成）、`.github/workflows/daily.yml`（平日18:10に自動実行）。設定手順は `journal/アプリの設定.md`。
+
 | ファイル | 内容 |
 |---|---|
 | `config.py` | ルールのパラメータ・銘柄リスト・テーマ株の除外リスト |

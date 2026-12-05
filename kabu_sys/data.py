@@ -143,6 +143,47 @@ def get_all(refresh: bool = False, earnings_for: list | None = None):
     return u, prices, ed
 
 
+def update_recent(period: str = "1mo") -> str:
+    """毎日の自動実行用: 全銘柄の直近1か月分を取り直し、キャッシュの株価に上書きで足す（全期間は取り直さない）."""
+    import yfinance as yf
+
+    prices = load_cached("prices_v2")
+    if prices is None:  # 初回は全期間
+        get_all()
+        return "全期間を取得"
+    codes = [k for k in prices if k != "_none"]
+    tickers = [k if k in BENCHMARKS else f"{k}.T" for k in codes]
+    n = 0
+    for k in range(0, len(tickers), 100):
+        chunk = tickers[k:k + 100]
+        raw = None
+        for _ in range(3):
+            try:
+                raw = yf.download(chunk, period=period, auto_adjust=False, actions=True, group_by="ticker",
+                                  progress=False, threads=True)
+                break
+            except Exception:
+                time.sleep(10)
+        if raw is None or raw.empty:
+            continue
+        for tk in chunk:
+            if tk not in raw.columns.get_level_values(0):
+                continue
+            d = raw[tk].dropna(subset=["Close"])
+            if d.empty:
+                continue
+            d.index = pd.to_datetime(d.index).tz_localize(None)
+            key = tk if tk in BENCHMARKS else tk[:-2]
+            new = d[["Open", "High", "Low", "Close", "Volume", "Dividends"]].astype(float)
+            old = prices[key]
+            prices[key] = pd.concat([old[old.index < new.index[0]], new])
+            n += 1
+        time.sleep(2)
+    save_cached("prices_v2", prices)
+    last = max(v.index[-1] for k, v in prices.items() if k != "_none")
+    return f"{n}銘柄を更新（最新 {last.date()}）"
+
+
 def world_index(fee: float = 0.0006) -> pd.Series:
     """全世界株式（オルカン相当）の円建て指数: ACWI（配当込み）× ドル円 − 信託報酬."""
     import numpy as np

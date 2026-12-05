@@ -661,10 +661,9 @@ PATTERN_NAMES = {"dip": "①高配当の押し目買い", "kenri": "②権利取
 _WATCH: dict = {}
 
 
-def pattern_now(P, names: dict, style: str) -> str:
-    """スイングの型ごとに、直近の終値で条件をそろえた銘柄（買いシグナル／下げ止まり待ち）."""
+def pattern_table(P, names: dict, style: str):
+    """スイングの型ごとに、直近の終値で条件をそろえた銘柄（買いシグナル／下げ止まり待ち）. (表, 必須条件, 合図) を返す."""
     import dataclasses as dc
-    from .config import DIP_PRESET
     from .config import SWING_OFFICIAL
     r = B.pattern_rules(dc.replace(Rules(), **SWING_OFFICIAL), style)
     conds = B.swing_conditions(P, r)
@@ -693,6 +692,11 @@ def pattern_now(P, names: dict, style: str) -> str:
     t = pd.DataFrame(rows)
     if len(t):
         t = t.assign(_o=t["判定"].map({"買いシグナル": 0, "見送り": 1, "下げ止まり待ち": 2})).sort_values(["_o", "RSI"]).drop(columns="_o")
+    return t, must, trig
+
+
+def pattern_now(P, names: dict, style: str) -> str:
+    t, must, trig = pattern_table(P, names, style)
     head = (f"## {PATTERN_NAMES[style]} — {P.cal[-1].date()} 引け時点\n\n条件: " + " / ".join(must + ([trig] if trig else [])) + "\n\n"
             "買いシグナルは翌営業日の寄付きで買う。損切りは終値ベース、40営業日で期限、決算5営業日前に手仕舞い。"
             "決算日・権利落ち日は去年の日付からの見込みなので、会社の発表で確かめる。\n\n")
