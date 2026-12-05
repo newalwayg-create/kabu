@@ -108,7 +108,7 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
     if rules.use_park_etf:
         codes.append(PARK)
     fields = ["Open", "High", "Low", "Close", "Dividends", "sma25", "sma75", "sma200", "rsi", "atr",
-              "obv_slope", "cmf", "mfi", "ret63", "ttm_div", "yield", "yield_avg5", "turnover", "turn_ratio"]
+              "obv_slope", "cmf", "mfi", "ret63", "ttm_div", "yield", "yield_avg5", "turnover", "turn_ratio", "Volume"]
     cols = {k: {} for k in fields}
     ne, ex, ad = {}, {}, {}
     for c in codes:
@@ -204,6 +204,8 @@ def swing_conditions(p: Panel, rules: Rules) -> dict:
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
     if rules.swing_style == "dip":
         return _dip_conditions(p, rules, ok)
+    if rules.swing_style in ("value", "kenri", "restart"):
+        return _pattern_conditions(p, rules, ok)
     conds = {
         "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
         "流動性(売買代金5千万円以上)": f["turnover"] >= ex.get("min_turnover", 5e7),
@@ -240,12 +242,93 @@ def _dip_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
     }
     if rules.div_growth_years or rules.yield_max:
         conds["配当の質(連続増配・利回り上限)"] = div_quality(p, rules)
+    ex = rules.extra
+    if ex.get("dryup"):
+        v = f["Volume"]
+        conds["売り枯れ(5日出来高が60日平均の8割以下)"] = v.rolling(5).mean() <= v.rolling(60).mean() * 0.8
+    if ex.get("macd_up"):
+        conds["MACDヒストグラムが2日続けて改善"] = _macd_hist_up(c)
     if rules.dip_turn_up:
-        conds["前日より高く引けた"] = c > c.shift()
+        conds.update(_trigger(f, ex.get("trigger", "up")))
     if rules.sector_flow_swing == "inflow":
         conds["業種が資金流入"] = by_stock(p, p.sec_inflow).fillna(False)
     elif rules.sector_flow_swing == "not_outflow":
         conds["業種が資金流出でない"] = ~by_stock(p, p.sec_outflow).fillna(False)
+    return conds
+
+
+def _macd(c: pd.DataFrame):
+    m = c.ewm(span=12, adjust=False, min_periods=26).mean() - c.ewm(span=26, adjust=False, min_periods=26).mean()
+    return m, m - m.ewm(span=9, adjust=False).mean()
+
+
+def _macd_hist_up(c: pd.DataFrame) -> pd.DataFrame:
+    _, h = _macd(c)
+    return (h > h.shift()) & (h.shift() > h.shift(2))
+
+
+def _trigger(f: dict, kind: str) -> dict:
+    """買う日の「下げ止まり」の合図."""
+    c, o, h, lo = f["Close"], f["Open"], f["High"], f["Low"]
+    if kind == "up":
+        return {"前日より高く引けた": c > c.shift()}
+    if kind == "hammer":  # 下ヒゲ: 安値から値幅の半分以上戻して引けた
+        return {"下ヒゲ(安値から値幅の半分以上戻した)": (np.minimum(o, c) - lo) >= 0.5 * (h - lo).where(h > lo)}
+    if kind == "ma5":
+        s5 = c.rolling(5).mean()
+        return {"5日線を上抜けた": (c > s5) & (c.shift() <= s5.shift())}
+    if kind == "up2":
+        return {"2日続けて前日より高く引けた": (c > c.shift()) & (c.shift() > c.shift(2))}
+    if kind == "outside":  # 前日の高値を上抜けて引けた
+        return {"前日の高値を上抜けて引けた": c > h.shift()}
+    return {}
+
+
+def _base_quality(p: Panel, rules: Rules, ok: pd.Series) -> dict:
+    f = p.f
+    c = f["Close"]
+    conds = {
+        "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
+        f"売買代金{rules.dip_min_turnover / 1e4:.0f}万円以上": f["turnover"] >= rules.dip_min_turnover,
+        "急に話題でない": ~p.buzz,
+        f"配当利回り{rules.dip_yield_min:.0f}%以上": f["yield"] >= rules.dip_yield_min,
+    }
+    if rules.div_growth_years or rules.yield_max:
+        conds["配当の質(減配なし・利回り上限)"] = div_quality(p, rules)
+    return conds
+
+
+def _pattern_conditions(p: Panel, rules: Rules, ok: pd.Series) -> dict:
+    """高配当の別パターン.
+
+    value  : 割安反発 — 利回りが自分の過去5年平均よりかなり高い（歴史的に安い）＋売られすぎ＋下げ止まり
+    kenri  : 権利取り前 — 権利落ちの20〜40営業日前に買い、権利落ちの直前に売る（配当狙いの買いが入る前に先回り）
+    restart: 再上昇 — 上昇トレンドで25日線を割る押しの後、MACDが上向きに戻って25日線を回復
+    """
+    f, ex = p.f, rules.extra
+    c, s25, s200 = f["Close"], f["sma25"], f["sma200"]
+    conds = _base_quality(p, rules, ok)
+    st = rules.swing_style
+    if st == "value":
+        conds[f"利回りが過去5年平均の{ex.get('cheap', 1.15):.2f}倍以上"] = f["yield"] >= f["yield_avg5"] * ex.get("cheap", 1.15)
+        conds[f"直近5日にRSI{rules.dip_rsi_max:.0f}以下"] = f["rsi"].rolling(5, min_periods=1).min() <= rules.dip_rsi_max
+        if ex.get("not_falling", 1):
+            conds["200日線が3か月前の−3%以内（下落が急でない）"] = s200 >= s200.shift(60) * 0.97
+    elif st == "kenri":
+        lo_, hi_ = ex.get("kenri_from", 20), ex.get("kenri_to", 40)
+        d = p.days_to_exdiv
+        conds[f"権利落ちまで{lo_}〜{hi_}営業日"] = (d >= lo_) & (d <= hi_)
+        if ex.get("kenri_trend", 1):
+            conds["75日線より上"] = c > f["sma75"]
+    elif st == "restart":
+        conds["200日線より上・200日線が上向き"] = (c > s200) & (s200 > s200.shift(20))
+        conds["直近10日に25日線を割った"] = (c < s25).astype(float).rolling(10, min_periods=1).max() > 0
+        _, h = _macd(c)
+        conds["MACDヒストグラムがプラスに転じた"] = (h > 0) & (h.shift() <= 0)
+        conds["25日線を回復"] = c > s25
+    trig = ex.get("trigger", "up" if st in ("value", "kenri") else None)
+    if trig:
+        conds.update(_trigger(f, trig))
     return conds
 
 
@@ -611,6 +694,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                 why = "利確"
             elif ne <= rules.earnings_exit_gap:
                 why = "決算前"
+            elif rules.extra.get("exit_before_exdiv") and p.days_to_exdiv[code].iat[i] <= rules.extra["exit_before_exdiv"]:
+                why = "権利落ち前"
             elif i - w.entry_i >= rules.time_stop_days:
                 why = "期限"
             elif not rules.extra.get("no_flow_exit") and f["obv_slope"][code].iat[i] < 0 and f["cmf"][code].iat[i] < -0.05 and c_ > w.entry:
