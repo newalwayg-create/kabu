@@ -163,25 +163,40 @@ def by_stock(p: Panel, sec_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
+def swing_conditions(p: Panel, rules: Rules) -> dict:
+    """スイングの買い条件を1つずつ返す（どの条件でどれだけ減るかを見るため）."""
     f = p.f
     c, lo = f["Close"], f["Low"]
     b = rules.pullback_band
+    ex = rules.extra
     touch = (((lo - f["sma25"]).abs() <= b * f["sma25"]) | ((lo - f["sma75"]).abs() <= b * f["sma75"]))
-    touch = touch.astype(float).rolling(3, min_periods=1).max() > 0
-    sig = ((c > f["sma200"]) & touch & (c > f["sma75"] * (1 - b))
-           & (f["rsi"] >= rules.rsi_low) & (f["rsi"] <= rules.rsi_high)
-           & (f["cmf"] > 0) & (f["obv_slope"] > 0)            # 資金流入の確認
-           & (c > f["Open"])                                  # 反発の確認（陽線）
-           & (f["ret63"] <= rules.theme_3m_return)            # テーマ化した急騰株は除外
-           & (f["turnover"] >= rules.extra.get("min_turnover", 5e7))
-           & ~p.buzz)                                         # 急に話題になった銘柄は除外
-    if rules.sector_flow_swing == "inflow":
-        sig &= by_stock(p, p.sec_inflow).fillna(False).values
-    elif rules.sector_flow_swing == "not_outflow":
-        sig &= ~by_stock(p, p.sec_outflow).fillna(False).values
+    touch = touch.astype(float).rolling(ex.get("touch_days", 3), min_periods=1).max() > 0
     ok = p.fund_ok & ~pd.Series([cc in THEME_BLACKLIST for cc in p.codes], p.codes)
-    return sig & ok.reindex(sig.columns).values
+    conds = {
+        "ファンダ合格・テーマ外": pd.DataFrame(np.broadcast_to(ok.reindex(c.columns).values, c.shape), c.index, c.columns),
+        "流動性(売買代金5千万円以上)": f["turnover"] >= ex.get("min_turnover", 5e7),
+        "急に話題でない": ~p.buzz,
+        "3か月+50%以下": f["ret63"] <= rules.theme_3m_return,
+        "200日線より上": c > f["sma200"],
+        "25日/75日線まで押した": touch & (c > f["sma75"] * (1 - b)),
+        f"RSI {rules.rsi_low:.0f}〜{rules.rsi_high:.0f}": (f["rsi"] >= rules.rsi_low) & (f["rsi"] <= rules.rsi_high),
+        "CMF>0": f["cmf"] > ex.get("cmf_min", 0.0),
+        "OBV上昇": (f["obv_slope"] > 0) if not ex.get("no_obv") else c.notna(),
+        "陽線": (c > f["Open"]) if not ex.get("no_up_day") else c.notna(),
+    }
+    if rules.sector_flow_swing == "inflow":
+        conds["業種が資金流入"] = by_stock(p, p.sec_inflow).fillna(False)
+    elif rules.sector_flow_swing == "not_outflow":
+        conds["業種が資金流出でない"] = ~by_stock(p, p.sec_outflow).fillna(False)
+    return conds
+
+
+def swing_signals(p: Panel, rules: Rules) -> pd.DataFrame:
+    sig = None
+    for v in swing_conditions(p, rules).values():
+        v = v.fillna(False) if hasattr(v, "fillna") else v
+        sig = v.copy() if sig is None else (sig & v.values)
+    return sig
 
 
 # ------------------------------------------------------------------ 本体
@@ -247,6 +262,10 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
     halt_until = -1
     block_month = None
     log_daily, log_trades, log_rebal, log_month = [], [], [], []
+    skips: dict = {}  # シグナルが出たのに買わなかった理由（件数）
+
+    def skip(why, n=1):
+        skips[why] = skips.get(why, 0) + n
     inc = {"div_nisa": 0.0, "div_tax": 0.0, "gain_nisa": 0.0, "gain_tax": 0.0}
 
     def px(code, i):
@@ -443,6 +462,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
             sh = min(sh, math.floor(rules.max_weight * eq_now / o_f / lot) * lot)
             sh = min(sh, math.floor(s.swing_cash / o_f / lot) * lot)
             if sh < lot:
+                skip("資金不足（スイング用の現金が足りない）")
                 continue
             s.swing_cash -= sh * o_f
             s.swings[code] = Swing(code, sh, o_f, o_f - stop_d, o_f * (1 + tgt_pct), i,
@@ -557,23 +577,40 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
         cap = rules.max_swing_positions // (2 if p.regime_weak.iat[i] else 1)
         if rules.extra.get("block_weak") and p.regime_weak.iat[i]:
             cap = 0
-        if len(s.swings) < cap and block_month != ym and i >= halt_until and i + 1 < len(cal):
-            today = sig.iloc[i]
-            cands = [c for c in today[today].index if c not in s.swings
-                     and p.next_earn[c].iat[i] >= rules.earnings_entry_gap
-                     and p.days_to_exdiv[c].iat[i] > rules.exdiv_block_days]
+        today = sig.iloc[i]
+        raw = [c for c in today[today].index if c not in s.swings]
+        if raw and i + 1 < len(cal):
+            if len(s.swings) >= cap:
+                skip("同時保有の上限（地合い悪化で半分を含む）", len(raw))
+                raw = []
+            elif block_month == ym:
+                skip("月間損失制限（月初比−2%）", len(raw))
+                raw = []
+            elif i < halt_until:
+                skip("下落停止（高値から−10%）", len(raw))
+                raw = []
+        if raw:
+            c1 = [c for c in raw if p.next_earn[c].iat[i] >= rules.earnings_entry_gap]
+            skip("決算が近い（15営業日以内）", len(raw) - len(c1))
+            cands = [c for c in c1 if p.days_to_exdiv[c].iat[i] > rules.exdiv_block_days]
+            skip("権利落ち日の直前", len(c1) - len(cands))
             cands.sort(key=lambda c: -(p.sec_score[p.sector[c]].iat[i] + f["cmf"][c].iat[i]))
             held = list(s.swings) + list(s.core)
             win = rets.iloc[max(0, i - 120):i].fillna(0)
+            n0 = len(cands)
             cands = corr_filter(cands, held, win, rules.max_pair_corr)
+            skip("保有銘柄との相関が高い", n0 - len(cands))
             # 業種上限
             secval = {}
             for c, h in s.core.items():
                 secval[p.sector[c]] = secval.get(p.sector[c], 0) + h.shares * px(c, i)
             for w in s.swings.values():
                 secval[p.sector[w.code]] = secval.get(p.sector[w.code], 0) + w.shares * px(w.code, i)
-            for c in cands[: cap - len(s.swings)]:
+            room = cap - len(s.swings)
+            skip("同じ日に複数シグナル（枠を超えた分）", max(0, len(cands) - room))
+            for c in cands[:room]:
                 if secval.get(p.sector[c], 0) > rules.max_sector * eq:
+                    skip("業種上限（1業種25%）")
                     continue
                 cl, a = float(C[c].iat[i]), float(f["atr"][c].iat[i])
                 stop_d = min(rules.stop_atr * a, rules.stop_max_pct * cl)
@@ -601,7 +638,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
     months = months.iloc[1:].set_index("月")
     months["税引後所得"] = _monthly_net(months, rules.tax)
     return {"daily": daily, "trades": pd.DataFrame(log_trades), "rebal": pd.DataFrame(log_rebal),
-            "months": months, "state": s}
+            "months": months, "state": s, "skips": skips}
 
 
 def _net_income(rows: list, tax: float) -> float:
