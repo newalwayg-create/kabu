@@ -24,6 +24,11 @@ EXTRA_UNIVERSE = {
 }
 
 # テーマ株として明示的に除外（scripts/flow_analysis.py の「グロース/景気敏感」テーマ群）
+# 高配当の深い押し目スイング（検証で前半・後半とも最も良かった設定。python -m kabu_sys screen で今日の候補を出す）
+DIP_PRESET = dict(swing_style="dip", sector_flow_swing="off", div_growth_years=5, yield_max=5.0,
+                  stop_atr=2.5, stop_max_pct=0.08, target_atr=4.0, target_min_pct=0.10, target_max_pct=0.15,
+                  time_stop_days=40, extra={"no_flow_exit": 1})
+
 THEME_BLACKLIST = set(
     "8035 6857 6920 7735 6146 6723 4062 6526 "   # 半導体
     "5803 5802 5801 "                              # AI電線・データセンター

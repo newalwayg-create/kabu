@@ -632,12 +632,43 @@ LIMITS_MD = """- **後知恵バイアス**: 財務指標（ROE・自己資本比
 - 将来の成績を保証するものではない。"""
 
 
+def dip_now(P, names: dict) -> str:
+    """高配当の深い押し目（dip型）: 直近の終値で条件をいくつ満たしているか."""
+    import dataclasses as dc
+    from .config import DIP_PRESET
+    r = dc.replace(Rules(), **DIP_PRESET)
+    conds = B.swing_conditions(P, r)
+    last = {k: v.fillna(False).iloc[-1] for k, v in conds.items()}
+    df = pd.DataFrame(last)
+    must = [k for k in df.columns if k != "前日より高く引けた"]
+    near = df[df[must].all(axis=1)]  # あとは「前日より高く引けた（下げ止まり）」を待つだけの銘柄も出す
+    f = P.f
+    rows = []
+    for c in near.index:
+        cl, a = f["Close"][c].ffill().iat[-1], f["atr"][c].ffill().iat[-1]
+        stop = min(r.stop_atr * a, r.stop_max_pct * cl)
+        tgt = float(np.clip(r.target_atr * a / cl, r.target_min_pct, r.target_max_pct))
+        miss = [k for k in df.columns if not near.at[c, k]]
+        ne = int(P.next_earn[c].iat[-1])
+        rows.append({"コード": c, "銘柄": names.get(c, ""), "判定": "買いシグナル" if not miss else "下げ止まり待ち", "終値": cl, "利回り%": round(f["yield"][c].ffill().iat[-1], 2),
+                     "RSI": round(f["rsi"][c].ffill().iat[-1], 1), "損切り目安": round(cl - stop), "目標目安": round(cl * (1 + tgt)),
+                     "減配なし年数": int(B.div_streak(P, False)[c].iat[-1]), "決算まで営業日": ne if ne < 999 else "不明(要確認)"})
+    t = pd.DataFrame(rows)
+    if len(t):
+        t = t.sort_values(["判定", "RSI"], ascending=[False, True])
+    head = (f"## 高配当の深い押し目（dip型スイング）— {P.cal[-1].date()} 引け時点\n\n"
+            "条件: ファンダ合格・テーマ外 / 売買代金1千万円以上 / 利回り3〜5% / 減配なし5年 / 200日線が半年前より上 / "
+            "60日高値から8%以上下げた / 200日線の−8%以内 / 直近5日にRSI40以下 / 前日より高く引けた\n"
+            "買いシグナルは翌営業日の寄付きで買う。損切りは終値ベース、40営業日で期限、決算5営業日前に手仕舞い。\n\n")
+    return head + (t.to_markdown(index=False) if len(t) else "（該当なし）")
+
+
 def main_screen():
     base = Rules()
     u, prices, earn, fund, listing = load(base)
     P = B.build_panel(prices, earn, fund, base)
     OUT.mkdir(parents=True, exist_ok=True)
     names = dict(zip(listing["コード"], listing["銘柄"]))
-    txt = sector_flow_now(P) + "\n\n" + screen_now(P, fund, names, base)
+    txt = sector_flow_now(P) + "\n\n" + dip_now(P, names) + "\n\n" + screen_now(P, fund, names, base)
     (OUT / "screen_now.md").write_text(txt, encoding="utf-8")
     print(txt)
