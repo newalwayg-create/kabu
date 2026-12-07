@@ -76,6 +76,7 @@ function viewToday() {
   h += buys.map(r => buyCard(r)).join("");
   if (!assets()) h += `<p class="muted">「その他」で総資産を入れると、買う株数が出ます。</p>`;
   h += `<p class="muted">決算日・権利落ち日は見込みです。注文前に会社のIRで確かめる。</p>`;
+  h += `<div id="cycle-slot"></div>`;
   return h;
 }
 
@@ -243,6 +244,7 @@ function go(t, pre) {
 function render(pre) {
   if (!D) { view.innerHTML = `<div class="empty">データがまだありません。<br>夜の更新を待ってください。</div>`; return; }
   view.innerHTML = { today: viewToday, hold: viewHold, cand: viewCand, log: () => viewLog(pre), more: viewMore }[tab]();
+  if (tab === "today" && window.loadCycle) loadCycle($("#cycle-slot"));
   if (tab === "log") $("#rec").onsubmit = e => { e.preventDefault(); submitRecord(e.target); };
   if (tab === "more") {
     $("#save-assets").onclick = () => { localStorage.setItem("assets", $("#assets").value.replace(/[^\d]/g, "")); $("#save-assets").textContent = "保存しました"; };

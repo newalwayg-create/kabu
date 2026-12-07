@@ -1,6 +1,6 @@
 /* 通知の受け取りと、オフラインでも開けるようにするキャッシュ */
-const CACHE = "swing-v1";
-const SHELL = ["./", "index.html", "style.css", "app.js", "config.js", "manifest.webmanifest", "icons/icon-192.png"];
+const CACHE = "swing-v2";
+const SHELL = ["./", "index.html", "style.css", "app.js", "cycle.js", "cycle.html", "config.js", "manifest.webmanifest", "icons/icon-192.png"];
 
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => {

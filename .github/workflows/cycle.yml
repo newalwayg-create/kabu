@@ -1,0 +1,40 @@
+# 場中に約20分ごと: 相場サイクル（app/cycle.json）だけを作り直してアプリを公開し直す。通知はしない。
+# アプリ本体のデータ（data.json）は前回の daily の実行で保存したものを使う。まだ無ければ公開しない。
+# スケジュール実行はデフォルトブランチにあるときだけ動く。GitHub の混み具合で数分〜十数分遅れることがある。
+name: cycle
+on:
+  schedule:
+    - cron: "*/20 0-6 * * 1-5"   # UTC 0:00〜6:40 = JST 9:00〜15:40
+  workflow_dispatch:
+concurrency: { group: kabu-cycle, cancel-in-progress: true }
+permissions: { contents: read }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: アプリのデータ（前回の daily）
+        id: app
+        uses: actions/cache/restore@v4
+        with:
+          path: app/data.json
+          key: kabu-app-none
+          restore-keys: kabu-app-
+      - name: 相場サイクルを作る
+        run: python -m kabu_cycle
+      - name: 公開用の設定
+        env: { VAPID_PUBLIC_KEY: "${{ secrets.VAPID_PUBLIC_KEY }}" }
+        run: |
+          printf 'window.KABU = { vapidPublicKey: "%s" };\n' "$VAPID_PUBLIC_KEY" > app/config.js
+      - name: Cloudflare Pages に公開
+        if: ${{ steps.app.outputs.cache-matched-key != '' && env.CF_TOKEN != '' }}
+        env: { CF_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy app --project-name=${{ vars.CF_PROJECT || 'kabu-swing' }} --branch=main

@@ -33,6 +33,14 @@ jobs:
         run: python -m kabu_sys update
       - name: 判定してアプリのデータを作る
         run: python -m kabu_sys app
+      - name: 相場サイクル（今日の引けまで）
+        continue-on-error: true   # 失敗しても通知は止めない
+        run: python -m kabu_cycle
+      - name: アプリのデータを場中の更新（cycle.yml）に渡す
+        uses: actions/cache/save@v4
+        with:
+          path: app/data.json
+          key: kabu-app-${{ github.run_id }}
       - name: 公開用の設定
         env: { VAPID_PUBLIC_KEY: "${{ secrets.VAPID_PUBLIC_KEY }}" }
         run: |

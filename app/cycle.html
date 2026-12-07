@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="style.css">
+<title>相場サイクル</title>
+</head>
+<body>
+<main id="cy" style="padding-top:calc(env(safe-area-inset-top) + 10px)"><p class="muted">読み込み中…</p></main>
+<script src="cycle.js"></script>
+<script>
+const el = document.getElementById("cy");
+loadCycle(el);
+// 場中は5分ごとに取り直す（データ自体は約20分ごとに更新）
+setInterval(() => { const h = new Date().getHours(); if (h >= 9 && h < 16) loadCycle(el); }, 5 * 60 * 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadCycle(el); });
+</script>
+</body>
+</html>
