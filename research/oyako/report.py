@@ -5,10 +5,21 @@
   子のPBR    1倍未満 +2 / 1〜1.5倍 +1（安く買える・PBR1倍割れの是正圧力）
   買取負担   少数株主分の時価総額が親の時価総額の5%未満 +2 / 15%未満 +1
   親PBR>子PBR  +1（親の株の方が割高＝買う側に回りやすい）
+
+売却スコア（親が子会社ごと他社に売る型。スバル興業→前田道路、インテリジェント ウェイブ→TIS）も
+目安として出す。各 +1、0〜5点。
+  業種33が親と違う / 特色の文章が親と重ならない（2文字の重なり 5%未満）= 親の本業から遠い
+  子のPBR 2倍以上 = 親に売却益が出る
+  子の時価総額が親の10%未満 = 親から見て小さい
+  親のPBR 1倍未満 か ROE 8%未満 = 資本効率の改善を迫られている
+上の2件で当てはめると インテリジェント ウェイブ 5点、スバル興業 3点（東宝は ROE・PBR が高い）。
+件数が2件しかないので検証ではない。
 """
 from __future__ import annotations
 
 from pathlib import Path
+
+import re
 
 import numpy as np
 import pandas as pd
@@ -30,6 +41,37 @@ def load() -> pd.DataFrame:
     s = s + np.where(d["買取負担%"] < 5, 2, np.where(d["買取負担%"] < 15, 1, 0))
     s = s + (d["親PBR"] > d["PBR"]).astype(int)
     d["スコア"] = s
+    return add_sell_score(d)
+
+
+def _bigrams(text: str, names: list[str]) -> set[str]:
+    t = str(text).replace("【特色】", "")
+    for n in names:
+        t = t.replace(n, "")
+    t = re.sub(r"[、。・（）()\s]|傘下|系|子会社|親会社|主力|首位|大手|国内|事業|展開|手がけ|強み|も|が|の|を|に|で|と|は", "", t)
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def add_sell_score(d: pd.DataFrame) -> pd.DataFrame:
+    lst = pd.read_csv(DATA / "listing.csv", dtype={"コード": str}).set_index("コード")
+    met = pd.read_csv(DATA / "metrics.csv", dtype={"コード": str}).set_index("コード")
+    sim = []
+    for r in d.itertuples():
+        names = [r.子, r.親, getattr(r, "_8")]  # 親(株主名)
+        a = _bigrams(lst["特色"].get(r.コード, ""), names)
+        b = _bigrams(lst["特色"].get(r.親コード, ""), names)
+        sim.append(len(a & b) / max(1, len(a | b)))
+    d["特色の重なり"] = sim
+    d["親業種"] = d["親コード"].map(lst["業種33"])
+    d["親ROE"] = d["親コード"].map(met["ROE"])
+    d["子/親規模%"] = d["時価総額億"] / d["親の時価総額億"] * 100
+    d["売却スコア"] = (
+        (d["業種33"] != d["親業種"]).astype(int)
+        + (d["特色の重なり"] < 0.05).astype(int)
+        + (d["PBR"] >= 2).astype(int)
+        + (d["子/親規模%"] < 10).astype(int)
+        + ((d["親PBR"] < 1) | (d["親ROE"] < 8)).astype(int)
+    )
     return d
 
 
@@ -80,6 +122,13 @@ def main() -> None:
         "スコアの付け方は `report.py` の先頭。過去データでの検証はしていない目安。",
         "",
         md(cand.head(40), base + ["親PBR", "スコア", "騰落6か月%"]),
+        "",
+        "## 3b. 売られる側の目安スコア（親40%以上、発表済み・急騰を除く）",
+        "親が子会社ごと他社に売る型（スバル興業→前田道路、インテリジェント ウェイブ→TIS）。"
+        "スコアの付け方は `report.py` の先頭。インテリジェント ウェイブは発表前の数字で5点、スバル興業は3点。",
+        "",
+        md(cand.sort_values(["売却スコア", "PBR"], ascending=[False, False]).head(40),
+           ["コード", "子", "業種33", "親", "親業種", "親の比率", "PBR", "親PBR", "親ROE", "子/親規模%", "時価総額億", "売却スコア", "スコア"]),
         "",
         "## 4. 上場子会社（40%以上）の多い親",
         "",
