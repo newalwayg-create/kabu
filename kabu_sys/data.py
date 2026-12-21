@@ -11,14 +11,14 @@ from .config import BENCHMARKS, DATA
 
 
 MIN_MCAP_OKU = 50  # 時価総額50億円以上（東洋シヤッター・TYK のような小型の高配当株も含む。S株なら少額で買える）
-MARKETS = ("東証PRM", "東証STD")
+MARKETS = ("東証PRM", "東証STD", "東証GRT")  # 2026-12-21 グロースも対象に追加（本人の判断）
 
 
 def universe() -> dict[str, str]:
-    """東証プライム・スタンダードの時価総額 MIN_MCAP_OKU 億円以上（33業種つき一覧から）."""
+    """東証プライム・スタンダード・グロースの時価総額 MIN_MCAP_OKU 億円以上（33業種つき一覧から）."""
     from .listing import fetch_listing
     li = fetch_listing()
-    li = li[li["市場"].isin(MARKETS) & (li["時価総額億"] >= MIN_MCAP_OKU) & li["コード"].str.match(r"^\d{4}$")]
+    li = li[li["市場"].isin(MARKETS) & (li["時価総額億"] >= MIN_MCAP_OKU) & li["コード"].str.match(r"^\d{3}[0-9A-Z]$")]  # 642A のような英字入りの新コードも含める
     return dict(zip(li["コード"], li["銘柄"]))
 
 
