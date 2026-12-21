@@ -66,7 +66,7 @@ class Rules:
     target_monthly_net: float = 30_000    # 税引後の目標（月）
 
     # ---- ファンダ（現在値で判定。バックテストでは後知恵バイアスあり）
-    roe_min: float = 8.0
+    roe_min: float = 5.0                 # 2026-12-21 に8%→5%（lab 合格。journal/rule_changes.md）
     op_margin_min: float = 5.0          # 営業利益率5%以上（金融は除く。データがない銘柄も不合格）
     equity_ratio_min: float = 50.0       # 自己資本比率50%以上（金融は除く）
     payout_max: float = 60.0
