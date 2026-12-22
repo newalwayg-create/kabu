@@ -32,7 +32,14 @@ def nav(pt, P, start):
     """start の終値を100とした評価額の推移（現金込み）."""
     q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"]})
     px = P[q.index].loc[start:].ffill()
-    v = (px * q).sum(axis=1) + pt.get("cash", 0)
+    held = (px * q).copy()
+    for h in pt["holdings"]:  # 途中で買った銘柄は、買う前は「買う予定の現金」として数える
+        if h.get("buy_date"):
+            t = h["code"] + ".T"
+            before = held.index < pd.Timestamp(h["buy_date"])
+            held.loc[before, t] = h["qty"] * h["buy_price"]
+            px.loc[before, t] = h["buy_price"]
+    v = held.sum(axis=1) + pt.get("cash", 0)
     return v / v.iloc[0] * 100, (px.iloc[-1] / px.iloc[0] - 1)
 
 
@@ -63,13 +70,14 @@ def main():
     codes = sorted({h["code"] + ".T" for pt in (pdf, real) for h in pt["holdings"]} | {TOPIX})
     raw = yf.download(codes, start="2019-06-01", auto_adjust=True, progress=False, group_by="ticker")
     P = pd.DataFrame({t: clean(raw[t]["Close"].dropna()) for t in codes}).sort_index()
-    P = P.reindex(P[TOPIX].dropna().index).ffill(limit=3)
+    P = P[P.notna().mean(axis=1) >= 0.5].ffill(limit=3)  # 半分以上の銘柄に値がある日を営業日とし、抜けは前日の値で埋める
     global PX_LAST
     PX_LAST = P.iloc[-1]
 
     a, ra = nav(pdf, P, start)
     b, rb = nav(real, P, start)
-    c = P[TOPIX].loc[start:] / P[TOPIX].loc[start:].iloc[0] * 100
+    tp = P[TOPIX].loc[start:].ffill()
+    c = tp / tp.iloc[0] * 100
     df = pd.DataFrame({"仮想PT(PDF)": a, "本物のPT": b, "TOPIX": c}).round(2)
     print(f"開始 {start} 終値＝100　最新 {df.index[-1].date()}\n")
     print(df.tail(15).to_string())
