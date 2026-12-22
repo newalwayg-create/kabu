@@ -1,10 +1,13 @@
-"""仮想PT（PDFの高配当10銘柄）・本物のPT・TOPIX を、同じ日（start）から並べて追いかける。
+"""本物のPT・仮想PT（PDFの高配当10銘柄）・ゲームPT・TOPIX を並べて追いかける。
 
-python research/paper_pt/track.py           # 開始日からの成績
+python research/paper_pt/track.py           # 成績
 python research/paper_pt/track.py --risk    # ＋過去データで見た分散・シャープ（今の比率のまま持っていた場合）
 
-- 起点は start の終値。本物のPTも取得単価ではなく start の評価額を100とする（同じ土俵で比べるため）。
-- 株価は配当込み（Yahoo の調整後終値）。権利落ちで下がった分を配当で取り戻した扱い。税金は考えない。
+- 4つ並べた表は、全部のPTがそろっている日（いちばん遅い start）の終値を100にする。
+- 「それぞれの開始日から」は、各PTの start からの成績と、同じ日から持った TOPIX を比べる。
+  holdings に price（買値）がある銘柄は、開始日の値を買値にする。
+- buy_date がある銘柄は、その日の前は buy_price×株数を現金として数える（途中で買った分）。
+- 株価は配当込み（Yahoo の調整後終値）。税金は考えない。データが抜けた日は前日の値で埋める。
 - --risk の過去成績は「今選んだ銘柄で過去を見る」ので甘く出る（後知恵）。分散・相関の比較に使う。
 """
 import json
@@ -20,6 +23,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "research")); sys.path.insert(0, str(ROOT / "research/frontier"))
 from data import clean  # noqa: E402
 
+FILES = {"本物のPT": "real_pt.json", "仮想PT(PDF)": "pdf_pt.json", "ゲームPT": "game_pt.json"}
 TOPIX = "1306.T"
 AN, RF = 245, 0.0075
 
@@ -28,81 +32,79 @@ def load(name):
     return json.loads((HERE / name).read_text(encoding="utf-8"))
 
 
-def nav(pt, P, start):
-    """start の終値を100とした評価額の推移（現金込み）."""
+def value(pt, P):
+    """start からの評価額（現金込み）と、銘柄ごとの開始時の値段."""
+    start = pt["start"]
     q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"]})
-    px = P[q.index].loc[start:].ffill()
-    held = (px * q).copy()
-    for h in pt["holdings"]:  # 途中で買った銘柄は、買う前は「買う予定の現金」として数える
-        if h.get("buy_date"):
-            t = h["code"] + ".T"
-            before = held.index < pd.Timestamp(h["buy_date"])
-            held.loc[before, t] = h["qty"] * h["buy_price"]
-            px.loc[before, t] = h["buy_price"]
-    v = held.sum(axis=1) + pt.get("cash", 0)
-    return v / v.iloc[0] * 100, (px.iloc[-1] / px.iloc[0] - 1)
+    px = P[q.index].loc[start:].ffill().copy()
+    for h in pt["holdings"]:
+        t = h["code"] + ".T"
+        if h.get("buy_date"):  # 途中で買った銘柄は、買う前は「買う予定の現金」として数える
+            px.loc[px.index < pd.Timestamp(h["buy_date"]), t] = h["buy_price"]
+    v = (px * q).sum(axis=1) + pt.get("cash", 0)
+    entry = pd.Series({h["code"] + ".T": h.get("price") or px[h["code"] + ".T"].iloc[0] for h in pt["holdings"]})
+    base = float((entry * q).sum() + pt.get("cash", 0))  # 買値があれば買値で、なければ開始日の終値で
+    return v, base, entry, px.iloc[-1]
 
 
-def risk(pt, R):
-    q = {h["code"] + ".T": h["qty"] for h in pt["holdings"]}
-    X = R[list(q)].dropna()
-    last = X.index[-1]
-    w = pd.Series({t: q[t] for t in q})  # 比率は start 時点の金額で
-    px0 = {h["code"] + ".T": h.get("price") for h in pt["holdings"]}
-    if all(v is not None for v in px0.values()):
-        w = w * pd.Series(px0)
-    else:
-        w = w * PX_LAST[list(q)]
-    w = w / w.sum()
+def risk(pt, R, last_px):
+    q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"]})
+    w = q * last_px[q.index]; w = w / w.sum()
+    X = R[list(q.index)].dropna()
     S = X.cov() * AN
     var = float(w @ S @ w); vol = var ** 0.5
-    p = (X * w).sum(axis=1); t = R[TOPIX].reindex(p.index)
+    p = (X * w).sum(axis=1); t = R[TOPIX].reindex(p.index).fillna(0)
     mu = (1 + p).prod() ** (AN / len(p)) - 1
     n = (1 + p).cumprod()
-    dr = float((w * np.sqrt(np.diag(S))).sum() / vol)
-    return {"期間": f"{X.index[0].date()}〜{last.date()}", "年率": mu, "分散": var, "ボラ": vol, "シャープ": (mu - RF) / vol,
-            "最大下落": float((n / n.cummax() - 1).min()), "β": float(np.cov(p, t)[0, 1] / t.var()), "分散効果": dr}
+    return {"期間": f"{X.index[0].date()}〜{X.index[-1].date()}", "年率": mu, "分散": var, "ボラ": vol, "シャープ": (mu - RF) / vol,
+            "最大下落": float((n / n.cummax() - 1).min()), "β": float(np.cov(p, t)[0, 1] / t.var()),
+            "分散効果": float((w * np.sqrt(np.diag(S))).sum() / vol)}
 
 
 def main():
-    pdf, real = load("pdf_pt.json"), load("real_pt.json")
-    start = pdf["start"]
-    codes = sorted({h["code"] + ".T" for pt in (pdf, real) for h in pt["holdings"]} | {TOPIX})
+    pts = {k: load(f) for k, f in FILES.items() if (HERE / f).exists()}
+    codes = sorted({h["code"] + ".T" for pt in pts.values() for h in pt["holdings"]} | {TOPIX})
     raw = yf.download(codes, start="2019-06-01", auto_adjust=True, progress=False, group_by="ticker")
     P = pd.DataFrame({t: clean(raw[t]["Close"].dropna()) for t in codes}).sort_index()
     P = P[P.notna().mean(axis=1) >= 0.5].ffill(limit=3)  # 半分以上の銘柄に値がある日を営業日とし、抜けは前日の値で埋める
-    global PX_LAST
-    PX_LAST = P.iloc[-1]
+    common = max(pt["start"] for pt in pts.values())
 
-    a, ra = nav(pdf, P, start)
-    b, rb = nav(real, P, start)
-    tp = P[TOPIX].loc[start:].ffill()
-    c = tp / tp.iloc[0] * 100
-    df = pd.DataFrame({"仮想PT(PDF)": a, "本物のPT": b, "TOPIX": c}).round(2)
-    print(f"開始 {start} 終値＝100　最新 {df.index[-1].date()}\n")
+    vals = {k: value(pt, P) for k, pt in pts.items()}
+    tp = P[TOPIX].ffill()
+    df = pd.DataFrame({k: v[0].loc[common:] / v[0].loc[common:].iloc[0] * 100 for k, v in vals.items()})
+    df["TOPIX"] = tp.loc[common:] / tp.loc[common:].iloc[0] * 100
+    df = df.round(2)
+    print(f"■ 4つ並べた勝負（{common} 終値＝100）　最新 {df.index[-1].date()}")
     print(df.tail(15).to_string())
     last = df.iloc[-1] - 100
-    print("\n開始からの騰落: " + "  ".join(f"{k} {v:+.2f}%" for k, v in last.items()))
-    lead = last.drop("TOPIX").idxmax()
-    print(f"今リードしているのは {lead}（差 {abs(last['仮想PT(PDF)'] - last['本物のPT']):.2f}ポイント）")
-    print("\n仮想PTの銘柄別: " + "  ".join(f"{h['name']} {ra[h['code'] + '.T'] * 100:+.1f}%" for h in pdf["holdings"]))
-    print("本物のPTの銘柄別: " + "  ".join(f"{h['name']} {rb[h['code'] + '.T'] * 100:+.1f}%" for h in real["holdings"]))
+    print("騰落: " + "  ".join(f"{k} {v:+.2f}%" for k, v in last.items()))
+    print(f"今の1位: {last.idxmax()}")
+
+    print("\n■ それぞれの開始日から（同じ日から持った TOPIX と比べる）")
+    for k, (v, base, entry, lastpx) in vals.items():
+        s = pts[k]["start"]
+        t0 = tp.loc[s:].iloc[0] if pts[k]["holdings"][0].get("price") is None else tp.loc[:s].iloc[-1]
+        r = v.iloc[-1] / base - 1; rt = tp.iloc[-1] / t0 - 1
+        print(f"{k}: {s}から {r:+.2%}（評価額 {v.iloc[-1]:,.0f}円、損益 {v.iloc[-1] - base:+,.0f}円）"
+              f" ／ TOPIX {rt:+.2%} ／ 差 {(r - rt) * 100:+.2f}ポイント")
+        q = {h["code"] + ".T": h for h in pts[k]["holdings"]}
+        print("   " + "  ".join(f"{h['name']} {lastpx[t] / entry[t] - 1:+.1%}" for t, h in q.items()))
 
     if "--risk" in sys.argv:
         R = P.pct_change(fill_method=None)
         rows = {}
-        for lab, since in [("過去5年", "2021-12-27"), ("直近2年", str((pd.Timestamp(start) - pd.DateOffset(years=2)).date()))]:
+        for lab, since in [("過去5年", "2021-12-27"), ("直近2年", str((pd.Timestamp(common) - pd.DateOffset(years=2)).date()))]:
             Rx = R.loc[since:]
-            rows[f"仮想PT {lab}"] = risk(pdf, Rx)
-            rows[f"本物のPT {lab}"] = risk(real, Rx)
+            for k, pt in pts.items():
+                rows[f"{k} {lab}"] = risk(pt, Rx, P.iloc[-1])
             t = Rx[TOPIX].dropna(); mu = (1 + t).prod() ** (AN / len(t)) - 1; n = (1 + t).cumprod()
             rows[f"TOPIX {lab}"] = {"期間": "", "年率": mu, "分散": t.var() * AN, "ボラ": t.std() * AN ** .5,
                                     "シャープ": (mu - RF) / (t.std() * AN ** .5), "最大下落": (n / n.cummax() - 1).min(), "β": 1.0, "分散効果": np.nan}
         out = pd.DataFrame(rows).T
         fmt = {"年率": "{:.1%}", "分散": "{:.4f}", "ボラ": "{:.1%}", "シャープ": "{:.2f}", "最大下落": "{:.1%}", "β": "{:.2f}", "分散効果": "{:.2f}"}
-        for k, f in fmt.items():
-            out[k] = out[k].map(lambda x, f=f: "—" if pd.isna(x) else f.format(x))
-        print("\n過去データで見たリスク（今の比率のまま持っていたと仮定・後知恵あり）")
+        for c, f in fmt.items():
+            out[c] = out[c].map(lambda x, f=f: "—" if pd.isna(x) else f.format(x))
+        print("\n■ 過去データで見たリスク（今の比率のまま持っていたと仮定・後知恵あり）")
         print(out.to_string())
 
 
