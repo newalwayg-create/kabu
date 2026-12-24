@@ -6,6 +6,7 @@ python research/paper_pt/track.py --risk    # ＋過去データで見た分散�
 - 4つ並べた表は、全部のPTがそろっている日（いちばん遅い start）の終値を100にする。
 - 「それぞれの開始日から」は、各PTの start からの成績と、同じ日から持った TOPIX を比べる。
   holdings に price（買値）がある銘柄は、開始日の値を買値にする。
+- sell_date がある銘柄は、その日から sell_price×株数を現金として数える（売った分）。
 - buy_date がある銘柄は、その日の前は buy_price×株数を現金として数える（途中で買った分）。
 - 株価は配当込み（Yahoo の調整後終値）。税金は考えない。データが抜けた日は前日の値で埋める。
 - --risk の過去成績は「今選んだ銘柄で過去を見る」ので甘く出る（後知恵）。分散・相関の比較に使う。
@@ -41,6 +42,8 @@ def value(pt, P):
         t = h["code"] + ".T"
         if h.get("buy_date"):  # 途中で買った銘柄は、買う前は「買う予定の現金」として数える
             px.loc[px.index < pd.Timestamp(h["buy_date"]), t] = h["buy_price"]
+        if h.get("sell_date"):  # 売った銘柄は、売った日からは「売って得た現金」として数える
+            px.loc[px.index >= pd.Timestamp(h["sell_date"]), t] = h["sell_price"]
     v = (px * q).sum(axis=1) + pt.get("cash", 0)
     entry = pd.Series({h["code"] + ".T": h.get("price") or px[h["code"] + ".T"].iloc[0] for h in pt["holdings"]})
     base = float((entry * q).sum() + pt.get("cash", 0))  # 買値があれば買値で、なければ開始日の終値で
