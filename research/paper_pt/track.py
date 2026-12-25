@@ -34,24 +34,37 @@ def load(name):
 
 
 def value(pt, P):
-    """start からの評価額（現金込み）と、銘柄ごとの開始時の値段."""
+    """start からの評価額（現金込み）と、銘柄ごとの開始時の値段.
+
+    途中の売買は現金の出入りとして数える: 買った日に買値×株数の現金が減り、売った日に売値×株数の現金が増える。
+    開始時の現金は「途中で現金が足りなくならない最小の額」＋ pt["cash"]（売ったお金で次を買った場合、二重に数えない）。
+    """
     start = pt["start"]
     q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"]})
     px = P[q.index].loc[start:].ffill().copy()
+    flow = pd.Series(0.0, index=px.index)  # その日の現金の出入り
     for h in pt["holdings"]:
         t = h["code"] + ".T"
-        if h.get("buy_date"):  # 途中で買った銘柄は、買う前は「買う予定の現金」として数える
-            px.loc[px.index < pd.Timestamp(h["buy_date"]), t] = h["buy_price"]
-        if h.get("sell_date"):  # 売った銘柄は、売った日からは「売って得た現金」として数える
-            px.loc[px.index >= pd.Timestamp(h["sell_date"]), t] = h["sell_price"]
-    v = (px * q).sum(axis=1) + pt.get("cash", 0)
-    entry = pd.Series({h["code"] + ".T": h.get("price") or px[h["code"] + ".T"].iloc[0] for h in pt["holdings"]})
-    base = float((entry * q).sum() + pt.get("cash", 0))  # 買値があれば買値で、なければ開始日の終値で
-    return v, base, entry, px.iloc[-1]
+        if h.get("buy_date"):
+            d = px.index[px.index >= pd.Timestamp(h["buy_date"])][0]
+            px.loc[px.index < d, t] = 0.0
+            flow[d] -= h["qty"] * h["buy_price"]
+        if h.get("sell_date"):
+            d = px.index[px.index >= pd.Timestamp(h["sell_date"])][0]
+            px.loc[px.index >= d, t] = 0.0
+            flow[d] += h["qty"] * h["sell_price"]
+    cum = flow.cumsum()
+    cash = cum - min(0.0, cum.min()) + pt.get("cash", 0)
+    v = (px * q).sum(axis=1) + cash
+    held = [h for h in pt["holdings"] if not h.get("sell_date")]
+    entry = pd.Series({h["code"] + ".T": h.get("price") or h.get("buy_price") or P[h["code"] + ".T"].loc[start:].iloc[0] for h in pt["holdings"]})
+    base = float(v.iloc[0]) if not pt["holdings"][0].get("price") else float((entry * q).sum() + pt.get("cash", 0))
+    last = P[q.index].ffill().iloc[-1]
+    return v, base, entry[[h["code"] + ".T" for h in held]], last
 
 
 def risk(pt, R, last_px):
-    q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"]})
+    q = pd.Series({h["code"] + ".T": h["qty"] for h in pt["holdings"] if not h.get("sell_date")})  # 今持っている銘柄だけ
     w = q * last_px[q.index]; w = w / w.sum()
     X = R[list(q.index)].dropna()
     S = X.cov() * AN
@@ -90,7 +103,7 @@ def main():
         r = v.iloc[-1] / base - 1; rt = tp.iloc[-1] / t0 - 1
         print(f"{k}: {s}から {r:+.2%}（評価額 {v.iloc[-1]:,.0f}円、損益 {v.iloc[-1] - base:+,.0f}円）"
               f" ／ TOPIX {rt:+.2%} ／ 差 {(r - rt) * 100:+.2f}ポイント")
-        q = {h["code"] + ".T": h for h in pts[k]["holdings"]}
+        q = {h["code"] + ".T": h for h in pts[k]["holdings"] if not h.get("sell_date")}
         print("   " + "  ".join(f"{h['name']} {lastpx[t] / entry[t] - 1:+.1%}" for t, h in q.items()))
 
     if "--risk" in sys.argv:
