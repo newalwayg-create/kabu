@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="スイング">
+<meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="style.css">
+<title>スイング</title>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1 id="title">今日</h1>
+    <p class="sub" id="asof">読み込み中…</p>
+  </div>
+  <button class="icon-btn" id="reload" aria-label="更新">↻</button>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabs" role="tablist">
+  <button data-tab="today" class="on" role="tab"><span>◎</span>今日</button>
+  <button data-tab="hold" role="tab"><span>▤</span>保有</button>
+  <button data-tab="cand" role="tab"><span>☰</span>候補</button>
+  <button data-tab="log" role="tab"><span>✎</span>記録</button>
+  <button data-tab="more" role="tab"><span>⚙</span>その他</button>
+</nav>
+
+<dialog id="sheet"><div id="sheet-body"></div><button class="close" onclick="sheet.close()">閉じる</button></dialog>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

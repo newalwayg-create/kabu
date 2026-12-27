@@ -4,3 +4,6 @@ __pycache__/
 data/
 
 output_demo/
+app/data.json
+app/notify.json
+scripts/node_modules/

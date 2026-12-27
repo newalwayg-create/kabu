@@ -1,0 +1,55 @@
+# 平日 18:10（日本時間）に1回: 株価を更新 → 判定 → アプリを公開 → iPhoneに通知。自動売買はしない。
+# スケジュール実行はデフォルトブランチにあるときだけ動く。
+name: daily
+on:
+  schedule:
+    - cron: "10 9 * * 1-5"   # UTC 9:10 = JST 18:10
+  workflow_dispatch:
+    inputs:
+      push_always:
+        description: "売買がなくても通知を送る（テスト用）"
+        type: boolean
+        default: false
+concurrency: { group: kabu-data, cancel-in-progress: false }
+permissions: { contents: read }
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300   # 初回はデータを全部取るので長い
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: データのキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: kabu-data-${{ github.run_id }}
+          restore-keys: kabu-data-
+      - run: pip install -r requirements.txt
+      - name: 株価を更新
+        run: python -m kabu_sys update
+      - name: 判定してアプリのデータを作る
+        run: python -m kabu_sys app
+      - name: 公開用の設定
+        env: { VAPID_PUBLIC_KEY: "${{ secrets.VAPID_PUBLIC_KEY }}" }
+        run: |
+          printf 'window.KABU = { vapidPublicKey: "%s" };\n' "$VAPID_PUBLIC_KEY" > app/config.js
+      - name: Cloudflare Pages に公開
+        if: ${{ env.CF_TOKEN != '' }}
+        env: { CF_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}" }
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy app --project-name=${{ vars.CF_PROJECT || 'kabu-swing' }} --branch=main
+      - name: iPhone に通知
+        working-directory: scripts
+        env:
+          VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
+          VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          PUSH_SUBSCRIPTION: ${{ secrets.PUSH_SUBSCRIPTION }}
+          PUSH_ALWAYS: ${{ inputs.push_always && '1' || '' }}
+        run: npm install --no-audit --no-fund && node push.mjs
