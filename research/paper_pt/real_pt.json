@@ -38,7 +38,9 @@
    "cost": 2188,
    "frame": "スイング",
    "take_profit": 2276,
-   "stop": 2057
+   "stop": 2057,
+   "armed_date": "2026-12-30",
+   "floor": 2232
   },
   {
    "code": "7466",
@@ -67,7 +69,9 @@
    "buy_date": "2026-12-22",
    "buy_price": 1304,
    "take_profit": 1356,
-   "stop": 1226
+   "stop": 1226,
+   "armed_date": "2026-12-30",
+   "floor": 1330
   },
   {
    "code": "7567",
@@ -101,7 +105,9 @@
    "buy_date": "2026-12-24",
    "buy_price": 1767,
    "take_profit": 1838,
-   "stop": 1661
+   "stop": 1661,
+   "armed_date": "2026-12-30",
+   "floor": 1802
   },
   {
    "code": "1414",
