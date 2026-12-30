@@ -126,6 +126,7 @@ def build_panel(prices: dict, earnings: dict, fund: pd.DataFrame, rules: Rules) 
     f = {k: pd.DataFrame(v, index=cal) for k, v in cols.items()}
     f["Close_ff"] = f["Close"].ffill()
     f["sma5"] = f["Close"].rolling(5).mean()
+    f["sma10"] = f["Close"].rolling(10).mean()
     n225 = prices["^N225"]["Close"].reindex(cal).ffill()
     vol20 = np.log(n225).diff().rolling(20).std() * np.sqrt(250)
     weak = (n225 < n225.rolling(rules.regime_ma).mean()) | (vol20 > rules.regime_vol)
@@ -786,7 +787,7 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                     w.stop = max(w.stop, lock, w.high - tat * w.atr)
                 else:  # tat < 0: 5日線を終値で割ったら売る（最低でも lock は守る）
                     w.stop = max(w.stop, lock)
-                    if c_ < f["sma5"][code].iat[i]:
+                    if c_ < f[pr.extra.get("trail_ma", "sma5")][code].iat[i]:
                         w.stop = max(w.stop, float(c_))
             if pr.s_kabu and c_ <= w.stop:
                 why = "損切り" if c_ < w.entry else "利益確保"
