@@ -443,6 +443,7 @@ class Swing:
     atr: float = 0.0
     high: float = 0.0
     armed: bool = False  # trail_after_target で目標に届いた
+    armed_i: int = -1  # 目標に届いた日
     style: str = ""
 
 
@@ -780,6 +781,8 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                     w.stop = max(w.stop, w.entry, w.high - pr.trail_atr * w.atr)
             tat = pr.extra.get("trail_after_target")  # 目標に届いたら売らずに、そこから高値−k×ATRで追いかける（検証用）
             if tat and (w.armed or c_ >= w.target):
+                if not w.armed:
+                    w.armed_i = i
                 w.armed = True
                 w.high = max(w.high, float(c_))
                 lock = w.entry * (1 + pr.extra.get("lock_pct", 0.02))
@@ -789,9 +792,12 @@ def run(p: Panel, rules: Rules, withdraw: bool = False, end: str | None = None) 
                     w.stop = max(w.stop, lock)
                     if c_ < f[pr.extra.get("trail_ma", "sma5")][code].iat[i]:
                         w.stop = max(w.stop, float(c_))
+            hat = pr.extra.get("hold_after_target")  # 目標に届いてから何日で売るか（検証用）
             if pr.s_kabu and c_ <= w.stop:
                 why = "損切り" if c_ < w.entry else "利益確保"
             elif pr.s_kabu and not pr.trail and not tat and c_ >= w.target:
+                why = "利確"
+            elif hat and w.armed and i - w.armed_i >= hat:
                 why = "利確"
             elif ne <= pr.earnings_exit_gap:
                 why = "決算前"
