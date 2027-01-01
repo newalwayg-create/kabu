@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<title>株価の測り方くらべ</title>
+<meta name="claude:search" content="ソニーグループを例に、PER・PBR・EV/EBITDA・配当割引・DCF・事業ごとの合計・PSRで株価を計算して比べるページ。スライダーで前提を動かすと、計算結果と比較グラフがその場で変わる。企業価値評価の計算機、バリュエーション比較、フットボールフィールドチャート。">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;600&family=Noto+Serif+JP:wght@600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#10191e);--ink:light-dark(#121212,#f1f4f5);--sub:light-dark(#50595e,#a9b7bd);--pale:light-dark(#e3ecf0,#1b2a32);--line:light-dark(#c4d0d6,#33454f);--blue:light-dark(#2e6f8e,#6fb3d3);--red:light-dark(#d60f07,#ff6a5f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 "Noto Sans JP","Hiragino Sans",sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.band>*{max-width:1080px;margin-inline:auto}
+h1,h2,h3{font-family:"Noto Serif JP","Hiragino Mincho ProN",serif;font-weight:600;text-wrap:balance;margin:0}
+h1{font-size:clamp(29px,5vw,46px);line-height:1.25}h2{font-size:clamp(23px,3vw,30px);line-height:1.3}h3{font-size:21px;line-height:1.35}
+p{margin:.6em 0;max-width:44em}small,.s{font-size:13.5px;color:var(--sub)}
+.tab{width:56px;height:14px;background:var(--red);margin:0 0 0 max(5vw,16px)}
+header p{margin-bottom:0}
+#chart{margin-top:26px;position:relative}
+.r{display:grid;grid-template-columns:9.5em minmax(0,1fr) 5.2em;gap:12px;align-items:center;padding:7px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+.r b{font-weight:600;line-height:1.35}.r output{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.t{position:relative;height:30px}.t i{position:absolute;top:9px;height:12px;background:var(--blue);opacity:.45}
+.t u{position:absolute;top:4px;width:5px;height:22px;margin-left:-2.5px;background:var(--blue)}
+.t s{position:absolute;top:-8px;bottom:-8px;width:2px;margin-left:-1px;background:var(--red)}
+.ax{border:0;font-size:13px;color:var(--sub);padding:0 0 4px}.ax .t{height:22px}.ax span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.ax .now{color:var(--red);font-weight:600}
+.pale{background:var(--pale)}
+.m{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 48px;padding:30px 0;border-top:1px solid var(--line)}
+.m:first-of-type{border:0}.m p{margin:.5em 0}.f{font-weight:600}
+.res{font-size:34px;font-weight:600;line-height:1.2;font-variant-numeric:tabular-nums}.res small{font-size:15px;margin-left:.5em}
+label{display:grid;grid-template-columns:minmax(0,1fr) auto;font-size:15px;margin-top:8px}label output{font-weight:600;font-variant-numeric:tabular-nums}
+input[type=range]{grid-column:1/-1;width:100%;height:44px;margin:0;accent-color:var(--blue)}
+button{font:inherit;min-height:44px;padding:0 18px;border:1px solid var(--ink);background:none;color:var(--ink);cursor:pointer}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+ul{padding-left:1.2em;max-width:46em}li{margin:.4em 0}a{color:var(--blue)}
+@media(max-width:700px){.m{grid-template-columns:minmax(0,1fr)}.r{grid-template-columns:6.4em minmax(0,1fr) 4.1em;gap:8px;font-size:14px}}
+</style></head><body>
+<div class="tab"></div>
+<header class="band">
+<h1>ソニーの妥当株価は、測り方しだいで1,750円から4,900円まで変わる</h1>
+<p>今の株価は4,284円（2026年12月30日終値）。主な方法の多くは4,000〜4,900円あたりに集まり、純資産や配当だけで測ると安く出ます。</p>
+<div id="chart"></div>
+<p class="s">濃い縦線＝下のスライダーの値で計算した株価、薄い帯＝前提を低め〜高めに振った幅、赤い線＝今の株価。</p>
+</header>
+<section class="band pale">
+<h2>前提を動かして試す</h2>
+<p>数字を動かすと、上のグラフも変わります。最初の値は、過去の実績や同業他社をもとにした目安で、正解ではありません。</p>
+<button id="reset" type="button">最初の値に戻す</button>
+<div id="ms"></div>
+</section>
+<section class="band">
+<h2>見方のコツ</h2>
+<ul>
+<li><b>1つの方法で決めない。</b>複数の方法が同じあたりを指すほど、その値段の根拠は強くなります。</li>
+<li><b>会社に合う方法を選ぶ。</b>銀行ならPBR、安定配当株なら配当割引、ソニーのような複合企業なら事業ごとの合計が合います。</li>
+<li><b>将来を使う方法ほど、前提に弱い。</b>配当割引とDCFは、割引率を1%変えるだけで答えが大きく動きます。</li>
+<li><b>逆向きに使う。</b>「いくらが妥当か」より「今の株価は何%の成長を見込んでいるか、それは現実的か」と考えるほうが判断しやすくなります。</li>
+</ul>
+<h2 style="margin-top:1.4em">使った数字</h2>
+<ul class="s">
+<li>今期（2027年3月期）の会社予想: 売上13兆円、純利益1兆3,300億円、営業CF 1兆6,000億円。事業別の営業利益予想はゲーム7,000億円、音楽4,450億円、映画2,000億円、電機1,500億円、半導体4,500億円（2026年11月5日、<a href="https://news.yahoo.co.jp/articles/98016d89393e5186e7801d1904543bf4e65f7a02">PHILE WEB</a>、<a href="https://note.com/famous_daisy3271/n/nd70ce78c00b2">noteの決算分析</a>）。電機は5月の予想が据え置きとの報道による。</li>
+<li>株数58.18億株、1株純資産1,464円、EBITDA 2兆3,003億円、年間配当35円、同業他社の倍率: Yahoo Finance（2027年1月1日取得）。</li>
+<li>過去のPER・PBRの幅: 四半期EPSと<a href="https://disclosure2dl.edinet-fsa.go.jp/searchdocument/pdf/S100YE2C.pdf">有価証券報告書</a>から計算。PBRは金融事業を含んでいた時期の値を含む。</li>
+<li>自社株買い5,000億円は2026年5月に決めた枠の上限で、毎年続くとは限らない。手元現金は借入を引いた約5,600億円（リースを除く）。ソニーフィナンシャルグループ株は約2,000億円と概算。</li>
+<li>投資の支出6,000億円、割引率7%、各成長率はこのページでの仮定。</li>
+</ul>
+<p class="s">計算のしくみを学ぶためのもので、売買をすすめるものではありません。</p>
+</section>
+<script>{
+const S=58.18,NOW=4284,Y=n=>Math.round(n).toLocaleString('ja-JP')+'円';
+const dcf=(f,g,r,t)=>{let v=0,c=f*1e4;for(let i=1;i<=10;i++){c*=1+g/100;v+=c/(1+r/100)**i}return(v+c*(1+t/100)/((r-t)/100)/(1+r/100)**10+5615)/S};
+const sum=(p,k=1)=>(.72*k*(7000*p[0]+4450*p[1]+2000*p[2]+1500*p[3]+4500*p[4]-750*18)+7615)/S;
+const M=[
+{id:'per',n:'PER',h:'PER：利益の何年分か',f:'1株利益 × PER',d:'いちばんよく使う方法。1株利益の会社予想は約229円、ソニーの過去5年のPERは12.9〜22.4倍（中央値17.8倍）です。',c:'利益が一時的に膨らんだり、赤字だったりする会社では当てになりません。',
+ i:[['会社予想からの利益のずれ',-40,60,5,0,'%'],['PER',6,35,.1,17.8,'倍']],v:a=>13300/S*(1+a[0]/100)*a[1],r:a=>[[a[0],12.9],[a[0],22.4]]},
+{id:'pbr',n:'PBR',h:'PBR：純資産の何倍か',f:'1株純資産 × PBR',d:'会社が持つ財産をもとに測ります。PBRは「ROE × PER」なので、稼ぐ力が高い会社ほど高くなります。ソニーの2021〜26年の期末は2.1〜2.8倍でした。',c:'ブランドや作品など、帳簿に載りにくい財産が多いソニーでは安めに出ます。銀行や商社向きです。',
+ i:[['PBR',.5,6,.1,2.2,'倍']],v:a=>1464*a[0],r:()=>[[2.1],[2.8]]},
+{id:'ev',n:'EV/EBITDA',h:'EV/EBITDA：会社をまるごと買うなら',f:'（EBITDA × 倍率 − 借金など）÷ 株数',d:'EBITDAは、設備などの償却費を引く前の利益です。会社の買収でよく使います。今のソニーは11.1倍、ディズニーは12.2倍、パナソニックは8.6倍、任天堂は20.5倍です。',c:'大きな設備投資が必要な会社を、良く見せすぎることがあります。',
+ i:[['倍率',5,20,.1,11,'倍']],v:a=>(23003*a[0]-6228)/S,r:()=>[[9],[13]]},
+{id:'ddm',n:'配当割引',h:'配当割引：受け取る配当だけで測る',f:'年間配当 ÷（割引率 − 配当の成長率）',d:'年35円の配当が、同じ率でずっと増えると考えます。割引率は、投資家が求める年間の利回りです。',c:'ソニーは利益の多くを投資と自社株買いに回すので、安く出すぎます。NTTのような安定配当株向きです。',
+ i:[['割引率',5,11,.5,7,'%'],['配当の成長率',0,6,.5,5,'%']],v:a=>35/(a[0]-a[1])*100,r:a=>[[a[0],a[1]-1],[a[0],Math.min(a[1]+1,a[0]-1)]]},
+{id:'pay',n:'総還元割引',h:'総還元割引：自社株買いも足す',f:'（配当＋自社株買い）÷（割引率 − 成長率）÷ 株数',d:'配当の約2,000億円に、自社株買いの枠5,000億円を足します。配当だけのときより、ソニーの実態に近くなります。',c:'自社株買いは毎年同じ額とは限りません。',
+ i:[['自社株買い（年）',0,8000,500,5000,'億円'],['割引率',5,11,.5,7,'%'],['成長率',0,6,.5,4,'%']],v:a=>(35*S+a[0])/(a[1]-a[2])*100/S,r:a=>[[a[0],a[1],a[2]-1],[a[0],a[1],Math.min(a[2]+1,a[1]-1)]]},
+{id:'dcf',n:'DCF',h:'DCF：将来の現金を今の価値に直す',f:'将来の自由な現金の合計（今の価値）＋ 手元現金',d:'理論の基本になる方法。営業で得る現金1兆6,000億円から投資6,000億円を引いた、1兆円を出発点にします。10年間成長し、その後はゆっくり伸びると考えます。',c:'遠い将来の価値が大半を占めるので、前提しだいで答えが大きく変わります。',
+ i:[['今の自由な現金（年）',.5,1.6,.05,1,'兆円'],['10年間の成長率',-2,15,.5,6,'%'],['割引率',5,11,.5,7,'%'],['11年目からの成長率',0,3,.5,1.5,'%']],v:a=>dcf(...a),r:a=>[[a[0],a[1]-3,a[2],a[3]],[a[0],a[1]+3,a[2],a[3]]],
+ x:a=>{let l=-30,h=40;for(let k=0;k<50;k++){const m=(l+h)/2;dcf(a[0],m,a[2],a[3])<NOW?l=m:h=m}return`今の4,284円は、この前提だと10年間<b>年${l.toFixed(1)}%</b>の成長を見込んだ値段です。`}},
+{id:'sotp',n:'事業ごとの合計',h:'事業ごとの合計：ばらして値段をつける',f:'各事業の税引後の利益 × その業界のPER の合計 ＋ 手元現金など',d:'最初のPERは、各業界の上場企業を目安にしました。ゲームは任天堂・カプコン・コナミ・バンダイナムコ、音楽はユニバーサルとワーナー、映画はディズニーとNetflix、電機はパナソニックとキヤノン、半導体はルネサス・村田・STマイクロ・TIです。',c:'複合企業は合計より安く評価されやすく（複合企業ディスカウント）、そのまま届くとは限りません。',
+ i:[['ゲーム（営業利益7,000億円）',8,40,1,26,'倍'],['音楽（4,450億円）',8,40,1,17,'倍'],['映画（2,000億円）',8,40,1,16,'倍'],['電機（1,500億円）',5,30,1,15,'倍'],['半導体（4,500億円）',5,40,1,19,'倍']],v:a=>sum(a),r:a=>[a,a],rr:a=>[sum(a,.8),sum(a,1.2)]},
+{id:'psr',n:'PSR（参考）',h:'PSR：売上の何倍か',f:'売上 ÷ 株数 × PSR',d:'利益がまだ出ていない成長企業に使います。今のソニーは1.9倍、ディズニーは2.2倍、ユニバーサルは2.6倍、パナソニックは0.85倍です。',c:'もうけの率の違いを無視するので、黒字のソニーにはあまり向きません。',
+ i:[['PSR',.3,5,.05,2.2,'倍']],v:a=>130000/S*a[0],r:()=>[[.85],[2.6]]}];
+const $=i=>document.getElementById(i),fmt=(x,u)=>(u==='億円'?(+x).toLocaleString('ja-JP'):+(+x).toFixed(2))+u;
+$('ms').innerHTML=M.map(m=>`<article class="m" id="${m.id}"><div><h3>${m.h}</h3><p class="f">${m.f}</p><p>${m.d}</p><p class="s">苦手なこと：${m.c}</p></div><div><div class="res" id="${m.id}-res" aria-live="polite"></div>${m.i.map((q,k)=>`<label for="${m.id}-in${k}"><span>${q[0]}</span><output id="${m.id}-v${k}"></output><input type="range" id="${m.id}-in${k}" min="${q[1]}" max="${q[2]}" step="${q[3]}" value="${q[4]}"></label>`).join('')}<p id="${m.id}-x" class="s"></p></div></article>`).join('');
+const MAX=8000,px=v=>Math.max(0,Math.min(100,v/MAX*100));
+const draw=()=>{
+ const rows=M.map(m=>{
+  const a=m.i.map((q,k)=>{const x=+$(`${m.id}-in${k}`).value;$(`${m.id}-v${k}`).textContent=fmt(x,q[5]);return x});
+  const bad=m.id==='ddm'?a[0]<=a[1]:m.id==='pay'?a[1]<=a[2]:false,v=bad?NaN:m.v(a);
+  $(m.id+'-res').innerHTML=bad?'計算できません<small>割引率は成長率より大きくしてください</small>':`${Y(v)}<small>今の株価より${v>=NOW?'+':'−'}${Math.abs((v/NOW-1)*100).toFixed(0)}%</small>`;
+  if(m.x)$(m.id+'-x').innerHTML=m.x(a);
+  const b=bad?[0,0]:(m.rr?m.rr(a):m.r(a).map(m.v)).sort((p,q)=>p-q);
+  return`<a class="r" href="#${m.id}"><b>${m.n}</b><span class="t"><i style="left:${px(b[0])}%;width:${px(b[1])-px(b[0])}%"></i><s style="left:${px(NOW)}%"></s>${bad?'':`<u style="left:${px(v)}%"></u>`}</span><output>${bad?'—':Y(v)}</output></a>`}).join('');
+ $('chart').innerHTML=`<div class="r ax"><span style="position:static;transform:none"></span><span class="t" style="position:relative;transform:none"><span style="left:0;transform:none">0</span><span class="now" style="left:${px(NOW)}%">今 4,284円</span><span style="left:100%;transform:translateX(-100%)">8,000</span></span><span style="position:static"></span></div>`+rows};
+$('ms').addEventListener('input',draw);
+$('reset').addEventListener('click',()=>{M.forEach(m=>m.i.forEach((q,k)=>{const e=$(`${m.id}-in${k}`);e.value=q[4];e.dispatchEvent(new Event('input',{bubbles:true}))}))});
+draw();
+}</script>
+<script type="module">const h=self.claude?.hot,$=i=>document.getElementById(i),v=e=>/checkbox|radio/.test(e.type)?e.checked:e.value,was={},t={},L=new Promise(r=>addEventListener('DOMContentLoaded',r)).then(()=>document.querySelectorAll('input,textarea,select').forEach(e=>{was[e.id]=v(e)}));let n=0;for(const x of['keydown','pointerdown'])addEventListener(x,e=>e.isTrusted&&(n=0),true);addEventListener('input',e=>{t[e.target.id]=1;h?.snapshot(()=>({_:Object.keys(t).filter(i=>i in was&&$(i)).map(i=>[i,was[i],v($(i))]),n:n+1}))},true);h?.ready(async d=>{await L;if((n=d.n|0)<9)d._?.forEach(([i,a,b])=>{const e=$(i),c=e&&v(e);if(e&&was[i]===a&&c!==b)if(b===!!b)e.click();else if(e.value=b,e.value!==b)e.value=c;else for(const x of['input','change'])e.dispatchEvent(new Event(x,{bubbles:true}))})})</script>
+</body></html>
