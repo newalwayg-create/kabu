@@ -86,6 +86,9 @@ THEMES = {
     "家電・AV": "6758 6752 6753",
     "郵政グループ": "6178 7182 7181",
     "ITサービス・DX": "4307 9719 3626 2327 4768",
+    "レアアース（南鳥島・リサイクル）": "6330 4082 5724 7456 2768 6269 5715",
+    "ヨウ素": "4107 1663",
+    "ペロブスカイト太陽電池": "4204 4107 1663 4118 6810 1407 7259",
 }
 
 
@@ -120,7 +123,7 @@ def main():
     rows = []
     for name, v in THEMES.items():
         m = [c for c in v.split() if c in C and C[c].iloc[-245:].notna().sum() > 120]
-        if len(m) < 3:
+        if len(m) < 2:
             continue
         w = mcap.reindex(m).fillna(mcap.reindex(m).median())
         r = (R[m].fillna(0) * w).sum(axis=1) / w.sum()
