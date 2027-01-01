@@ -14,6 +14,17 @@ D = Path(__file__).resolve().parents[1] / "data" / "research" / "q"
 OUT = Path(__file__).resolve().parents[1] / "output"
 
 
+def daily():
+    """日次終値。1日で3倍超・3割未満の段差（分割の未調整、JALの再上場）より前は使わない。"""
+    px = pd.read_pickle(D / "close.pkl").ffill(limit=5)
+    r = px / px.shift(1)
+    for t in px:
+        b = r.index[(r[t] > 3) | (r[t] < .3)]
+        if len(b):
+            px.loc[px.index < b[-1], t] = np.nan
+    return px
+
+
 def load():
     e = pd.read_pickle(D / "eps.pkl").dropna(subset=["eps"]).copy()
     e = e[e.ts < pd.Timestamp.now(tz="Asia/Tokyo")]
@@ -22,7 +33,7 @@ def load():
     e = e.sort_values("ts").drop_duplicates(["ticker", "q"], keep="first")
     E = e.pivot(index="q", columns="ticker", values="eps")
     E = E.reindex(pd.period_range(E.index.min(), E.index.max(), freq="Q"))
-    px = pd.read_pickle(D / "close.pkl").ffill(limit=5)
+    px = daily()
     P = px.groupby(px.index.to_period("Q")).last().reindex(E.index)
     return E, P
 
