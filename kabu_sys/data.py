@@ -176,6 +176,16 @@ def update_recent(period: str = "1mo") -> str:
             key = tk if tk in BENCHMARKS else tk[:-2]
             new = d[["Open", "High", "Low", "Close", "Volume", "Dividends"]].astype(float)
             old = prices[key]
+            # 取り直した期間に株式分割があると、新しい値は分割後の基準・古い値は分割前の基準のままになり、
+            # つなぎ目で株価が飛ぶ。重なる最初の日の比で古い値をそろえる（そろえた後は比が1なので二重にはならない）
+            if "Stock Splits" in d and d["Stock Splits"].fillna(0).gt(0).any():
+                d0 = new.index[0]
+                if d0 in old.index and new.at[d0, "Close"] > 0:
+                    r = old.at[d0, "Close"] / new.at[d0, "Close"]
+                    if abs(r - 1) > 0.2:
+                        old = old.copy()
+                        old[["Open", "High", "Low", "Close", "Dividends"]] /= r
+                        old["Volume"] *= r
             prices[key] = pd.concat([old[old.index < new.index[0]], new])
             n += 1
         time.sleep(2)
